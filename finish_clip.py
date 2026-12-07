@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -162,7 +163,8 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
     if not fl_script.exists():
         raise FileNotFoundError(f"firelight.py not found at {fl_script}")
 
-    settings_path = workdir / "firelight_settings.json"
+    uid = uuid.uuid4().hex[:8]
+    settings_path = workdir / f"firelight_settings_{uid}.json"
     if isinstance(cfg.get("settings"), dict):
         settings_path.write_text(json.dumps(cfg["settings"], indent=2))
     elif cfg.get("settings_path"):
@@ -170,7 +172,7 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
     else:
         raise ValueError("firelight stage requires 'settings' dict or 'settings_path'")
 
-    out_dir = fl_repo / "renders" / f"fc_{os.getpid()}_{int(time.time() * 1000)}"
+    out_dir = fl_repo / "renders" / f"fc_{os.getpid()}_{uid}"
     out_dir.mkdir(parents=True, exist_ok=True)
     log(f"Stage 2 [FIRELIGHT]: running {fl_script.name}")
     cmd = [
