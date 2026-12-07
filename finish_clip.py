@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""
+finish_clip.py — Unified One-Clip-In -> One-Clip-Out Video Finishing Runner
+
+Stages (each optional and toggleable via --recipe JSON):
+  1. repair    : RAFT-Large optical flow + 16-bit period-4 comb-null + deband (batch_repair.py)
+  2. firelight : Optional flicker plug-in sub-process
+  3. grade     : Pure-Python float32 grade ('y_curve', 'cdl_soft_toe', 'cube', or 'none')
+  4. filmic    : Pure-Python float32 optical/35mm finish ('filmic', 'roughen', or 'none')
+  5. deliver   : ProRes 422 HQ or DNxHR HQX 10-bit BT.709 master + optional review MP4 + verification
+
+Every FFmpeg call explicitly tags input and output as BT.709 / TV range.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+BT709_IN_TAGS = [
+    "-color_range", "tv",
+    "-colorspace", "bt709",
+    "-color_primaries", "bt709",
+    "-color_trc", "bt709",
+]
+BT709_OUT_TAGS = [
+    "-color_primaries", "bt709",
+    "-color_trc", "bt709",
+    "-colorspace", "bt709",
+    "-color_range", "tv",
+]
+SETPARAMS_10BIT = (
+    "format=yuv422p10le,"
+    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+)
+
+
+def log(msg: str) -> None:
+    print(f"[finish_clip] {msg}", flush=True)
+
+
+def ensure_homebrew_ffmpeg_symlink() -> None:
+    if sys.platform == "darwin":
+        return
+    hb = Path("/opt/homebrew/bin")
+    hb.mkdir(parents=True, exist_ok=True)
+    for tool in ("ffmpeg", "ffprobe"):
+        dst = hb / tool
+        if not dst.exists():
+            src = shutil.which(tool)
+            if src:
+                dst.symlink_to(src)
+
+
+def probe_video(path: Path) -> Dict[str, Any]:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries",
+        "stream=codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,"
+        "color_range,color_space,color_transfer,color_primaries",
+        "-of", "json", str(path),
+    ])
+    return json.loads(out)["streams"][0]
+
+
+def decode_check(path: Path) -> bool:
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0 or r.stderr.strip():
+        log(f"DECODE CHECK FAILED on {path}: {r.stderr.strip()}")
+        return False
+    return True
+
+
+def frame_telemetry(path: Path, frame_indices=(0, 24, 49)) -> Dict[str, Any]:
+    info = probe_video(path)
+    w, h = int(info["width"]), int(info["height"])
+    nb = int(info.get("nb_frames") or 0)
+    idxs = sorted({min(i, max(0, nb - 1)) for i in frame_indices}) if nb > 0 else [0]
+    sel = "+".join(f"eq(n,{i})" for i in idxs)
+    cmd = [
+        "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(path),
+        "-vf", f"select='{sel}'", "-fps_mode", "vfr",
+        "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-",
+    ]
+    raw = subprocess.check_output(cmd)
+    y_sz = w * h
+    uv_sz = (w // 2) * h
+    fsz = y_sz + 2 * uv_sz
+    arr = np.frombuffer(raw, dtype=np.uint16)
+    n = len(arr) // fsz
+    stats = {}
+    for k in range(n):
+        f = arr[k * fsz:(k + 1) * fsz]
+        y = f[:y_sz].astype(np.float64)
+        u = f[y_sz:y_sz + uv_sz].astype(np.float64)
+        v = f[y_sz + uv_sz:].astype(np.float64)
+        stats[f"f{idxs[k]}"] = {
+            "y_min": float(y.min()),
+            "y_max": float(y.max()),
+            "y_mean": round(float(y.mean()), 3),
+            "y_p": [round(float(x), 2) for x in np.percentile(y, [1, 5, 50, 95, 99])],
+            "u_mean": round(float(u.mean()), 3),
+            "v_mean": round(float(v.mean()), 3),
+        }
+    return stats
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
+    import batch_repair
+    log("Stage 1 [REPAIR]: running RAFT-Large + 16-bit temporal comb-null + deband")
+    device = batch_repair.get_device()
+    log(f"  device={device}")
+    w, h, fps_str, fps_val, _ = batch_repair.probe_video(str(src))
+    model = batch_repair.raft_large(
+        weights=batch_repair.Raft_Large_Weights.DEFAULT, progress=False
+    ).eval()
+    n, fwd, bwd, is_cut, sub_before = batch_repair.pass1_stream_flows(
+        model, str(src), w, h, None, device
+    )
+    pulse_before = batch_repair.compute_pulse_from_sub(sub_before, fps_val)
+    sub_after = batch_repair.pass2_stream_fuse_and_encode(
+        str(src), str(dst), w, h, fps_str, n, fwd, bwd, is_cut, device,
+        max_frames=None,
+        deband_luma=float(cfg.get("deband_luma", 0.006)),
+        deband_chroma=float(cfg.get("deband_chroma", 0.016)),
+        deband_range=int(cfg.get("deband_range", 20)),
+    )
+    pulse_after = batch_repair.compute_pulse_from_sub(sub_after, fps_val)
+    red_pct = (1.0 - pulse_after / max(pulse_before, 1e-6)) * 100.0
+    log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({red_pct:+.1f}%)")
+
+
+def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, threads: int) -> None:
+    ensure_homebrew_ffmpeg_symlink()
+    fl_repo = Path(cfg.get("repo") or HERE / "firelight")
+    fl_script = fl_repo / "firelight.py"
+    if not fl_script.exists():
+        raise FileNotFoundError(f"firelight.py not found at {fl_script}")
+
+    settings_path = workdir / "firelight_settings.json"
+    if isinstance(cfg.get("settings"), dict):
+        settings_path.write_text(json.dumps(cfg["settings"], indent=2))
+    elif cfg.get("settings_path"):
+        shutil.copyfile(cfg["settings_path"], settings_path)
+    else:
+        raise ValueError("firelight stage requires 'settings' dict or 'settings_path'")
+
+    out_dir = fl_repo / "renders" / f"fc_{os.getpid()}_{int(time.time() * 1000)}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log(f"Stage 2 [FIRELIGHT]: running {fl_script.name}")
+    cmd = [
+        sys.executable, "-I", str(fl_script), str(src),
+        "--settings", str(settings_path),
+        "--output", str(out_dir),
+        "--no-review-artifacts",
+    ]
+    try:
+        res = subprocess.run(cmd, cwd=str(fl_repo), capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"firelight.py failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+        raw_master = None
+        for line in reversed(res.stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    j = json.loads(line)
+                    raw_master = j.get("outputs", {}).get("master")
+                    if raw_master:
+                        break
+                except json.JSONDecodeError:
+                    pass
+        if not raw_master:
+            movs = sorted(out_dir.glob("*.mov"))
+            if not movs:
+                raise RuntimeError(f"firelight produced no master .mov.\n{res.stdout}\n{res.stderr}")
+            raw_master = str(movs[0])
+
+        log("Stage 2 [FIRELIGHT]: converting master with explicit BT.709/tv tags")
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
+            *BT709_IN_TAGS, "-i", raw_master,
+            "-map", "0:v:0",
+            "-vf", SETPARAMS_10BIT,
+            "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+            "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
+            "-movflags", "+write_colr", "-an", str(dst),
+        ], check=True)
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    gtype = cfg.get("type", "none")
+    if gtype == "none":
+        shutil.copyfile(src, dst)
+        return
+
+    info = probe_video(src)
+    w, h = int(info["width"]), int(info["height"])
+    fps = info["r_frame_rate"]
+
+    if gtype == "y_curve":
+        y_min = float(cfg.get("y_min", 64.0))
+        y_max = float(cfg.get("y_max", 940.0))
+        y_pivot = float(cfg.get("y_pivot", 64.0))
+        y_slope = float(cfg.get("y_slope", 1.0))
+        log(f"Stage 3 [GRADE]: applying 10-bit y_curve (pivot={y_pivot}, slope={y_slope}) in float32")
+        y_sz = w * h
+        uv_sz = (w // 2) * h
+        frame_bytes = (y_sz + 2 * uv_sz) * 2
+        dec = subprocess.Popen([
+            "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(src),
+            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-",
+        ], stdout=subprocess.PIPE)
+        enc = subprocess.Popen([
+            "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
+            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-s", f"{w}x{h}", "-r", fps,
+            *BT709_IN_TAGS, "-i", "-",
+            "-vf", SETPARAMS_10BIT,
+            "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+            "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
+            "-movflags", "+write_colr", "-an", str(dst),
+        ], stdin=subprocess.PIPE)
+        try:
+            while True:
+                buf = dec.stdout.read(frame_bytes)
+                if not buf or len(buf) < frame_bytes:
+                    break
+                arr = np.frombuffer(buf, dtype=np.uint16).copy()
+                y = arr[:y_sz].astype(np.float32)
+                y = np.clip(y_min + (y - y_pivot) * y_slope, y_min, y_max)
+                arr[:y_sz] = np.rint(y).astype(np.uint16)
+                enc.stdin.write(arr.tobytes())
+        finally:
+            dec.stdout.close()
+            enc.stdin.close()
+            if dec.wait() != 0 or enc.wait() != 0:
+                raise RuntimeError("Python y_curve grade pipe failed")
+    elif gtype in ("cdl_soft_toe", "cube"):
+        import grade_py
+        rng = np.random.default_rng(int(cfg.get("seed", 42)))
+        dither_lsb = float(cfg.get("dither_lsb", 0.75))
+        undo_stops = float(cfg.get("undo_exposure_stops", 0.0))
+        lut = None
+        if gtype == "cube":
+            lut_path = Path(cfg["lut_path"])
+            if not lut_path.exists():
+                raise FileNotFoundError(f".cube LUT not found: {lut_path}")
+            lut = grade_py.load_cube(lut_path)
+            log(f"Stage 3 [GRADE]: applying .cube LUT {lut_path.name} (undo_stops={undo_stops})")
+        else:
+            log("Stage 3 [GRADE]: applying cdl_soft_toe in float32")
+
+        frame_bytes = w * h * 3 * 2
+        dec = subprocess.Popen([
+            "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(src),
+            "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
+        ], stdout=subprocess.PIPE)
+        enc = subprocess.Popen([
+            "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
+            "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{w}x{h}", "-r", fps,
+            "-i", "-",
+            "-vf", SETPARAMS_10BIT,
+            "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+            "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
+            "-movflags", "+write_colr", "-an", str(dst),
+        ], stdin=subprocess.PIPE)
+        try:
+            while True:
+                buf = dec.stdout.read(frame_bytes)
+                if not buf or len(buf) < frame_bytes:
+                    break
+                rgb = np.frombuffer(buf, dtype=np.uint16).reshape(h, w, 3).astype(np.float32) / 65535.0
+                if gtype == "cdl_soft_toe":
+                    out = grade_py.apply_cdl_soft_toe(rgb, cfg)
+                else:
+                    out = grade_py.apply_cube(lut, rgb, undo_exposure_stops=undo_stops)
+                if dither_lsb > 0:
+                    out = grade_py.tpdf_dither_10bit(out, rng, strength_lsb=dither_lsb)
+                out_u16 = np.rint(np.clip(out, 0.0, 1.0) * 65535.0).astype(np.uint16)
+                enc.stdin.write(out_u16.tobytes())
+        finally:
+            dec.stdout.close()
+            enc.stdin.close()
+            if dec.wait() != 0 or enc.wait() != 0:
+                raise RuntimeError(f"Python grade ({gtype}) pipe failed")
+    else:
+        raise ValueError(f"Unsupported grade type: {gtype}")
+
+
+def run_filmic(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    mode = cfg.get("mode", "filmic")
+    if mode == "none":
+        shutil.copyfile(src, dst)
+        return
+
+    info = probe_video(src)
+    w, h = int(info["width"]), int(info["height"])
+    fps = info["r_frame_rate"]
+    nb = int(info.get("nb_frames") or 0)
+    seed = int(cfg.get("seed", 42))
+
+    if mode == "filmic":
+        import filmic_finish as ff_mod
+        preset = cfg.get("preset", "night-35mm")
+        fcfg = ff_mod.PRESETS[preset]
+        for k, v in cfg.get("overrides", {}).items():
+            if hasattr(fcfg, k):
+                setattr(fcfg, k, v)
+        log(f"Stage 4 [FILMIC]: mode=filmic, preset={preset}, {w}x{h} @ {fps}, seed={seed}")
+        engine = ff_mod.FilmicProcessor(w, h, fcfg, seed=seed)
+    elif mode == "roughen":
+        import roughen_py
+        level = cfg.get("level", "B")
+        log(f"Stage 4 [FILMIC]: mode=roughen, level={level}, {w}x{h} @ {fps}, seed={seed}")
+        engine = roughen_py.RoughenProcessor(w, h, level=level, seed=seed, overrides=cfg.get("overrides"))
+    else:
+        raise ValueError(f"Unsupported filmic mode: {mode} (use 'filmic', 'roughen', or 'none')")
+
+    frame_bytes = w * h * 3 * 2
+    dec = subprocess.Popen([
+        "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(src),
+        "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
+    ], stdout=subprocess.PIPE)
+    enc = subprocess.Popen([
+        "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
+        "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{w}x{h}", "-r", fps,
+        "-i", "-",
+        "-vf", SETPARAMS_10BIT,
+        "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+        "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
+        "-movflags", "+write_colr", "-an", str(dst),
+    ], stdin=subprocess.PIPE)
+
+    idx = 0
+    try:
+        while True:
+            buf = dec.stdout.read(frame_bytes)
+            if not buf or len(buf) < frame_bytes:
+                break
+            rgb = np.frombuffer(buf, dtype=np.uint16).reshape(h, w, 3).astype(np.float32) / 65535.0
+            out = engine.process_frame(rgb, idx)
+            out_u16 = np.rint(np.clip(out, 0.0, 1.0) * 65535.0).astype(np.uint16)
+            enc.stdin.write(out_u16.tobytes())
+            idx += 1
+            if idx % 25 == 0 or (nb and idx == nb):
+                log(f"  filmic frame {idx}/{nb or '?'}")
+    finally:
+        dec.stdout.close()
+        enc.stdin.close()
+        if dec.wait() != 0 or enc.wait() != 0:
+            raise RuntimeError("Filmic pipe failed")
+
+
+def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None) -> None:
+    log(f"Stage 5 [REVIEW MP4]: encoding clean H.264 review -> {dst.name}")
+    cmd = [
+        "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
+        *BT709_IN_TAGS, "-i", str(src),
+    ]
+    if audio_src is not None:
+        cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]
+    else:
+        cmd += ["-map", "0:v:0", "-an"]
+    cmd += [
+        "-vf", "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
+        "-c:v", "libx264", "-crf", "16", "-preset", "fast",
+        *BT709_OUT_TAGS, "-movflags", "+faststart", str(dst),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="One-clip-in -> one-clip-out video finishing runner")
+    ap.add_argument("--input", required=True, type=Path)
+    ap.add_argument("--output", required=True, type=Path)
+    ap.add_argument("--recipe", required=True, type=Path, help="JSON stage recipe")
+    ap.add_argument("--review-mp4", type=Path, default=None)
+    ap.add_argument("--report", type=Path, default=None)
+    ap.add_argument("--threads", type=int, default=4)
+    args = ap.parse_args()
+
+    t0 = time.time()
+    recipe = json.loads(args.recipe.read_text())
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    stage_telemetry: Dict[str, Any] = {}
+    stage_timings: Dict[str, float] = {}
+
+    with tempfile.TemporaryDirectory(prefix="finish_clip_") as td:
+        wd = Path(td)
+        cur = args.input
+        stage_telemetry["input"] = frame_telemetry(cur)
+
+        if recipe.get("repair"):
+            ts = time.time()
+            nxt = wd / "01_repaired.mov"
+            run_repair(cur, nxt, recipe["repair"])
+            stage_timings["repair_s"] = round(time.time() - ts, 2)
+            stage_telemetry["repair"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("firelight"):
+            ts = time.time()
+            nxt = wd / "02_firelight.mov"
+            run_firelight(cur, nxt, recipe["firelight"], wd, args.threads)
+            stage_timings["firelight_s"] = round(time.time() - ts, 2)
+            stage_telemetry["firelight"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("grade") and recipe["grade"].get("type", "none") != "none":
+            ts = time.time()
+            nxt = wd / "03_graded.mov"
+            run_grade(cur, nxt, recipe["grade"], args.threads)
+            stage_timings["grade_s"] = round(time.time() - ts, 2)
+            stage_telemetry["grade"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("filmic") and recipe["filmic"].get("mode", "none") != "none":
+            ts = time.time()
+            nxt = wd / "04_filmic.mov"
+            run_filmic(cur, nxt, recipe["filmic"], args.threads)
+            stage_timings["filmic_s"] = round(time.time() - ts, 2)
+            stage_telemetry["filmic"] = frame_telemetry(nxt)
+            cur = nxt
+
+        deliver_codec = (recipe.get("deliver") or {}).get("codec", "prores422hq")
+        tmp_out = args.output.with_suffix(".tmp.mov")
+        if deliver_codec == "dnxhr_hqx":
+            log("Stage 5 [DELIVER]: encoding DNxHR HQX 10-bit 4:2:2 BT.709 master")
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-y", "-threads", str(args.threads),
+                *BT709_IN_TAGS, "-i", str(cur),
+                "-vf", SETPARAMS_10BIT,
+                "-c:v", "dnxhd", "-profile:v", "dnxhr_hqx",
+                "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
+                "-movflags", "+write_colr", "-an", str(tmp_out),
+            ], check=True)
+        else:
+            shutil.copyfile(cur, tmp_out)
+        tmp_out.replace(args.output)
+
+        if args.review_mp4:
+            ts = time.time()
+            args.review_mp4.parent.mkdir(parents=True, exist_ok=True)
+            make_review_mp4(args.output, args.review_mp4, args.threads, audio_src=args.input)
+            stage_timings["review_mp4_s"] = round(time.time() - ts, 2)
+
+    ok_master = decode_check(args.output)
+    ok_review = decode_check(args.review_mp4) if args.review_mp4 else True
+    report = {
+        "input": str(args.input),
+        "output": str(args.output),
+        "elapsed_s": round(time.time() - t0, 2),
+        "timings": stage_timings,
+        "decode_ok": ok_master and ok_review,
+        "ffprobe": probe_video(args.output),
+        "sha256": sha256_file(args.output),
+        "telemetry": stage_telemetry,
+    }
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2))
+    log(f"DONE in {report['elapsed_s']}s | decode_ok={report['decode_ok']} | out={args.output.name}")
+    if not report["decode_ok"]:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

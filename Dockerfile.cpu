@@ -1,0 +1,26 @@
+# Slim CPU-only video finishing worker (~350 MB, ~5s pod boot)
+FROM python:3.13-trixie
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_ROOT_USER_ACTION=ignore
+
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends ffmpeg curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /opt/homebrew/bin && \
+    ln -sf /usr/bin/ffmpeg /opt/homebrew/bin/ffmpeg && \
+    ln -sf /usr/bin/ffprobe /opt/homebrew/bin/ffprobe
+
+RUN pip install --no-cache-dir \
+    "numpy==2.2.6" \
+    "opencv-python-headless==4.11.0.86" \
+    "pillow==11.2.1"
+
+WORKDIR /opt/video-finish
+COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py pod_worker.py self_test.py /opt/video-finish/
+
+RUN python3 /opt/video-finish/self_test.py
+
+ENTRYPOINT ["/bin/bash", "-c"]
+CMD ["sleep infinity"]

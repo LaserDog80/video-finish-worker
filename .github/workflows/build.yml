@@ -1,0 +1,54 @@
+name: Build and push GHCR images
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cpu
+            dockerfile: Dockerfile.cpu
+            tag: cpu
+          - name: gpu
+            dockerfile: Dockerfile
+            tag: gpu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push (${{ matrix.name }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ghcr.io/laserdog80/video-finish-worker:${{ matrix.tag }}
+            ghcr.io/laserdog80/video-finish-worker:${{ matrix.tag }}-${{ github.sha }}
+          cache-from: ${{ matrix.name == 'cpu' && 'type=gha,scope=cpu' || '' }}
+          cache-to: ${{ matrix.name == 'cpu' && 'type=gha,mode=max,scope=cpu' || '' }}
+
+      - name: Print pinned digest
+        run: |
+          echo "IMAGE_${{ matrix.name }}=ghcr.io/laserdog80/video-finish-worker@${{ steps.build.outputs.digest }}"
