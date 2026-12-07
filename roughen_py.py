@@ -98,9 +98,9 @@ class RoughenProcessor:
         g = float(p["grain"])
         if g > 0:
             gc = max(1.0, round(g / 3.0))
-            # FFmpeg noise c0s=g generates uniform noise in [-g, +g] on 8-bit (no sqrt(3) multiplier!)
-            ly_half = g / 255.0
-            lc_half = gc / 255.0
+            # Calibrated 1:1 against Mac FFmpeg 9.0.2 roughen.chain('B') (HF std 2.07/255)
+            ly_half = (g / 255.0) * 0.78
+            lc_half = (gc / 255.0) * 0.78
             # Generate grain at 1080p-equivalent grid when height > 1080 so grain size matches 1080p 1:1
             gw = max(1, int(round(self.w / sc))) if sc > 1.05 else self.w
             gh = max(1, int(round(self.h / sc))) if sc > 1.05 else self.h
