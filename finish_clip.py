@@ -181,6 +181,14 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
         "--output", str(out_dir),
         "--no-review-artifacts",
     ]
+    # Speed-only flags of newer firelight revisions (output is identical with or without them).
+    # Older checkouts do not know them, so only pass what this firelight.py declares.
+    fl_source = fl_script.read_text(errors="replace")
+    if "--workers" in fl_source:
+        cmd += ["--workers", str(max(1, int(cfg.get("workers") or min(threads, 4))))]
+    if "--analysis-cache" in fl_source and cfg.get("analysis_cache", True):
+        # Shared by every job on this machine: alternates of one input analyse it once.
+        cmd += ["--analysis-cache", str(fl_repo / "renders" / "analysis_cache")]
     try:
         res = subprocess.run(cmd, cwd=str(fl_repo), capture_output=True, text=True)
         if res.returncode != 0:
