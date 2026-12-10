@@ -263,7 +263,54 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
-def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+def sample_rgb_frames(path: Path, max_samples: int = 4) -> np.ndarray:
+    """Sample up to max_samples evenly-spaced frames from path as float32 RGB in [0, 1]."""
+    info = probe_video(path)
+    w, h = int(info["width"]), int(info["height"])
+    nb = int(info.get("nb_frames") or 1)
+    if nb <= 1:
+        idxs = [0]
+    else:
+        idxs = sorted({int(round(i * (nb - 1) / max(max_samples - 1, 1))) for i in range(max_samples)})
+    sel = "+".join(f"eq(n,{i})" for i in idxs)
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(path),
+        "-vf", f"select='{sel}',{YUV_TO_RGB48_BT709}",
+        "-fps_mode", "vfr", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
+    ])
+    arr = np.frombuffer(raw, dtype=np.uint16).reshape(-1, 3).astype(np.float32) / 65535.0
+    return arr
+
+
+def build_pre_deband_filter(cfg: Dict[str, Any], pix_fmt: str = "") -> Optional[str]:
+    """Optional 16-bit pre-grade deband filter to smooth 8-bit H.264 sky/gradient blocks before LUT/OCIO.
+    Accepts False (off), True (on), 'auto' (on only for 8-bit inputs, untouched for 10-bit+), or a dict.
+    """
+    pd = cfg.get("pre_deband", False)
+    if not pd:
+        return None
+    if isinstance(pd, str) and pd.lower() == "auto":
+        # 10-bit/12-bit/16-bit pixel formats carry '10', '12', or '16' (e.g. yuv422p10le)
+        if any(b in pix_fmt for b in ("10", "12", "16")):
+            return None
+        t1 = t2 = t3 = 0.02
+        rng = 20
+        blur = 1
+    elif isinstance(pd, dict):
+        thr = float(pd.get("thr", 0.02))
+        t1 = float(pd.get("1thr", thr))
+        t2 = float(pd.get("2thr", thr))
+        t3 = float(pd.get("3thr", thr))
+        rng = int(pd.get("range", 20))
+        blur = 1 if pd.get("blur", True) else 0
+    else:
+        t1 = t2 = t3 = 0.02
+        rng = 20
+        blur = 1
+    return f"format=yuv422p16le,deband=1thr={t1}:2thr={t2}:3thr={t3}:range={rng}:blur={blur}"
+
+
+def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int, workdir: Optional[Path] = None) -> None:
     gtype = cfg.get("type", "none")
     if gtype == "none":
         shutil.copyfile(src, dst)
@@ -324,7 +371,11 @@ def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
             lut = grade_py.load_cube(lut_path)
             log(f"Stage 3 [GRADE]: applying .cube LUT {lut_path.name} (undo_stops={undo_stops})")
         elif gtype == "ocio":
-            ocio_proc = grade_py.OCIOGradeProcessor(cfg)
+            needs_ref = bool(cfg.get("ref_image")) or any(
+                (s.get("op") or "").lower() == "match_ref" for s in (cfg.get("steps") or [])
+            )
+            src_samples = sample_rgb_frames(src) if needs_ref else None
+            ocio_proc = grade_py.OCIOGradeProcessor(cfg, src_sample_rgb=src_samples, workdir=workdir)
             log(
                 f"Stage 3 [GRADE]: applying OCIO ({' -> '.join(ocio_proc.step_summary)}; "
                 f"config={ocio_proc.config_name}, OCIO {ocio_proc.ocio_version})"
@@ -332,10 +383,15 @@ def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
         else:
             log("Stage 3 [GRADE]: applying cdl_soft_toe in float32")
 
+        pre_deband_vf = build_pre_deband_filter(cfg, pix_fmt=info.get("pix_fmt", ""))
+        dec_vf = f"{pre_deband_vf},{YUV_TO_RGB48_BT709}" if pre_deband_vf else YUV_TO_RGB48_BT709
+        if pre_deband_vf:
+            log(f"Stage 3 [GRADE]: 16-bit pre-deband enabled ({pre_deband_vf})")
+
         frame_bytes = w * h * 3 * 2
         dec = subprocess.Popen([
             "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(src),
-            "-vf", YUV_TO_RGB48_BT709,
+            "-vf", dec_vf,
             "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
         ], stdout=subprocess.PIPE)
         enc = subprocess.Popen([
@@ -495,7 +551,7 @@ def main() -> None:
         if recipe.get("grade") and recipe["grade"].get("type", "none") != "none":
             ts = time.time()
             nxt = wd / "03_graded.mov"
-            run_grade(cur, nxt, recipe["grade"], args.threads)
+            run_grade(cur, nxt, recipe["grade"], args.threads, workdir=wd)
             stage_timings["grade_s"] = round(time.time() - ts, 2)
             stage_telemetry["grade"] = frame_telemetry(nxt)
             cur = nxt

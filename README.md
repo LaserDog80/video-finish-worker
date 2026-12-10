@@ -21,6 +21,7 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 
 - **Single `.cube` or `.clf` file:** `{"type": "ocio", "file": "/path/to/look.cube"}` (tetrahedral interpolation by default)
 - **ASC CDL:** `{"type": "ocio", "cdl": {"slope": [1.05, 1.0, 0.95], "offset": [0, 0, 0], "power": [1, 1, 1], "sat": 1.05}}`
+- **Reference-image match (broadcast-safe):** `{"type": "ocio", "ref_image": "/path/to/still.jpg", "pre_deband": "auto", "strength": 0.85, "highlight_rolloff": 0.68, "max_slope": 1.45, "neutral_damp": 0.50, "skin_protect": 0.65}` — solves a smooth 33³ `.cube` LUT in Oklab with highlight/shadow desaturation roll-off, capped tonal slope, neutral-highlight damping, skin-tone protection, and optional 16-bit pre-grade `deband` (`true`, `false`, or `"auto"` which deband-smooths 8-bit H.264/AI inputs while leaving 10-bit ProRes masters untouched).
 - **Chained pipeline (`steps`):**
   ```json
   {
