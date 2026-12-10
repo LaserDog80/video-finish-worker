@@ -5,7 +5,7 @@ finish_clip.py — Unified One-Clip-In -> One-Clip-Out Video Finishing Runner
 Stages (each optional and toggleable via --recipe JSON):
   1. repair    : RAFT-Large optical flow + 16-bit period-4 comb-null + deband (batch_repair.py)
   2. firelight : Optional flicker plug-in sub-process
-  3. grade     : Pure-Python float32 grade ('y_curve', 'cdl_soft_toe', 'cube', or 'none')
+  3. grade     : Pure-Python float32 / OpenColorIO grade ('y_curve', 'cdl_soft_toe', 'cube', 'ocio', or 'none')
   4. filmic    : Pure-Python float32 optical/35mm finish ('filmic', 'roughen', or 'none')
   5. deliver   : ProRes 422 HQ or DNxHR HQX 10-bit BT.709 master + optional review MP4 + verification
 
@@ -48,6 +48,17 @@ SETPARAMS_10BIT = (
     "format=yuv422p10le,"
     "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 )
+YUV_TO_RGB48_BT709 = (
+    "scale=in_color_matrix=bt709:in_range=tv:out_range=full"
+    ":flags=accurate_rnd+full_chroma_int+full_chroma_inp,"
+    "format=rgb48le"
+)
+RGB48_TO_YUV10_BT709 = (
+    "scale=in_range=full:out_color_matrix=bt709:out_range=tv"
+    ":flags=accurate_rnd+full_chroma_int+full_chroma_inp,"
+    "format=yuv422p10le,"
+    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+)
 
 
 def log(msg: str) -> None:
@@ -71,11 +82,39 @@ def probe_video(path: Path) -> Dict[str, Any]:
     out = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries",
-        "stream=codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,"
+        "stream=codec_name,profile,width,height,pix_fmt,r_frame_rate,nb_frames,duration,"
         "color_range,color_space,color_transfer,color_primaries",
         "-of", "json", str(path),
     ])
     return json.loads(out)["streams"][0]
+
+
+def probe_audio_and_timecode(path: Path) -> Dict[str, Any]:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-show_entries",
+        "format_tags=timecode:stream=codec_type,codec_name,sample_rate,channels:stream_tags=timecode",
+        "-of", "json", str(path),
+    ])
+    data = json.loads(out)
+    audio_streams = []
+    timecode = (data.get("format", {}).get("tags") or {}).get("timecode")
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "audio":
+            audio_streams.append({
+                "codec_name": s.get("codec_name"),
+                "sample_rate": s.get("sample_rate"),
+                "channels": s.get("channels"),
+            })
+        if not timecode:
+            tc = (s.get("tags") or {}).get("timecode")
+            if tc:
+                timecode = tc
+    return {
+        "has_audio": len(audio_streams) > 0,
+        "audio_streams": audio_streams,
+        "timecode": timecode,
+    }
 
 
 def decode_check(path: Path) -> bool:
@@ -271,31 +310,39 @@ def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
             enc.stdin.close()
             if dec.wait() != 0 or enc.wait() != 0:
                 raise RuntimeError("Python y_curve grade pipe failed")
-    elif gtype in ("cdl_soft_toe", "cube"):
+    elif gtype in ("cdl_soft_toe", "cube", "ocio"):
         import grade_py
         rng = np.random.default_rng(int(cfg.get("seed", 42)))
         dither_lsb = float(cfg.get("dither_lsb", 0.75))
         undo_stops = float(cfg.get("undo_exposure_stops", 0.0))
         lut = None
+        ocio_proc = None
         if gtype == "cube":
             lut_path = Path(cfg["lut_path"])
             if not lut_path.exists():
                 raise FileNotFoundError(f".cube LUT not found: {lut_path}")
             lut = grade_py.load_cube(lut_path)
             log(f"Stage 3 [GRADE]: applying .cube LUT {lut_path.name} (undo_stops={undo_stops})")
+        elif gtype == "ocio":
+            ocio_proc = grade_py.OCIOGradeProcessor(cfg)
+            log(
+                f"Stage 3 [GRADE]: applying OCIO ({' -> '.join(ocio_proc.step_summary)}; "
+                f"config={ocio_proc.config_name}, OCIO {ocio_proc.ocio_version})"
+            )
         else:
             log("Stage 3 [GRADE]: applying cdl_soft_toe in float32")
 
         frame_bytes = w * h * 3 * 2
         dec = subprocess.Popen([
             "ffmpeg", "-v", "error", *BT709_IN_TAGS, "-i", str(src),
+            "-vf", YUV_TO_RGB48_BT709,
             "-f", "rawvideo", "-pix_fmt", "rgb48le", "-",
         ], stdout=subprocess.PIPE)
         enc = subprocess.Popen([
             "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
             "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{w}x{h}", "-r", fps,
             "-i", "-",
-            "-vf", SETPARAMS_10BIT,
+            "-vf", RGB48_TO_YUV10_BT709,
             "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
             "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
             "-movflags", "+write_colr", "-an", str(dst),
@@ -308,6 +355,8 @@ def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
                 rgb = np.frombuffer(buf, dtype=np.uint16).reshape(h, w, 3).astype(np.float32) / 65535.0
                 if gtype == "cdl_soft_toe":
                     out = grade_py.apply_cdl_soft_toe(rgb, cfg)
+                elif gtype == "ocio":
+                    out = ocio_proc.apply(rgb)
                 else:
                     out = grade_py.apply_cube(lut, rgb, undo_exposure_stops=undo_stops)
                 if dither_lsb > 0:
@@ -459,18 +508,45 @@ def main() -> None:
             stage_telemetry["filmic"] = frame_telemetry(nxt)
             cur = nxt
 
-        deliver_codec = (recipe.get("deliver") or {}).get("codec", "prores422hq")
+        deliver_cfg = recipe.get("deliver") or {}
+        deliver_codec = deliver_cfg.get("codec", "prores422hq")
+        preserve_audio = bool(deliver_cfg.get("preserve_audio", True))
+        preserve_timecode = bool(deliver_cfg.get("preserve_timecode", True))
+        src_meta = probe_audio_and_timecode(args.input)
+        want_audio = preserve_audio and src_meta["has_audio"]
+        want_tc = src_meta["timecode"] if (preserve_timecode and src_meta["timecode"]) else None
+
         tmp_out = args.output.with_suffix(".tmp.mov")
         if deliver_codec == "dnxhr_hqx":
             log("Stage 5 [DELIVER]: encoding DNxHR HQX 10-bit 4:2:2 BT.709 master")
-            subprocess.run([
+            cmd = [
                 "ffmpeg", "-v", "error", "-y", "-threads", str(args.threads),
                 *BT709_IN_TAGS, "-i", str(cur),
+            ]
+            if want_audio:
+                cmd += ["-i", str(args.input), "-map", "0:v:0", "-map", "1:a", "-c:a", "copy"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            cmd += [
                 "-vf", SETPARAMS_10BIT,
                 "-c:v", "dnxhd", "-profile:v", "dnxhr_hqx",
                 "-pix_fmt", "yuv422p10le", *BT709_OUT_TAGS,
-                "-movflags", "+write_colr", "-an", str(tmp_out),
-            ], check=True)
+            ]
+            if want_tc:
+                cmd += ["-timecode", want_tc]
+            cmd += ["-movflags", "+write_colr", str(tmp_out)]
+            subprocess.run(cmd, check=True)
+        elif want_audio or want_tc:
+            log(f"Stage 5 [DELIVER]: remuxing ProRes 422 HQ master (audio={want_audio}, tc={want_tc})")
+            cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(cur)]
+            if want_audio:
+                cmd += ["-i", str(args.input), "-map", "0:v:0", "-map", "1:a", "-c:v", "copy", "-c:a", "copy"]
+            else:
+                cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
+            if want_tc:
+                cmd += ["-timecode", want_tc]
+            cmd += ["-movflags", "+write_colr", str(tmp_out)]
+            subprocess.run(cmd, check=True)
         else:
             shutil.copyfile(cur, tmp_out)
         tmp_out.replace(args.output)
@@ -490,6 +566,7 @@ def main() -> None:
         "timings": stage_timings,
         "decode_ok": ok_master and ok_review,
         "ffprobe": probe_video(args.output),
+        "media_meta": probe_audio_and_timecode(args.output),
         "sha256": sha256_file(args.output),
         "telemetry": stage_telemetry,
     }

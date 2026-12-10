@@ -19,7 +19,8 @@ RUN apt-get update -qq && \
 
 RUN pip install --no-cache-dir \
     "opencv-python-headless==4.11.0.86" \
-    "pillow==11.2.1"
+    "pillow==11.2.1" \
+    "opencolorio==2.6.0"
 
 # Pre-cache torchvision RAFT-Large weights so Repair pods boot with zero model download
 RUN python3 -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights; raft_large(weights=Raft_Large_Weights.DEFAULT, progress=False)"

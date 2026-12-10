@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 
 def main() -> None:
     import cv2
+    import PyOpenColorIO as ocio
     import filmic_finish
     import roughen_py
     import grade_py
@@ -26,7 +27,7 @@ def main() -> None:
         torch_info = f"torch {torch.__version__} (cuda={torch.cuda.is_available()})"
     except ImportError:
         torch_info = "torch=cpu-slim(omitted)"
-    print(f"Python {sys.version.split()[0]} | {torch_info} | cv2 {cv2.__version__}")
+    print(f"Python {sys.version.split()[0]} | {torch_info} | cv2 {cv2.__version__} | OCIO {ocio.__version__}")
 
     with tempfile.TemporaryDirectory(prefix="selftest_") as td:
         td = Path(td)
@@ -34,14 +35,16 @@ def main() -> None:
         subprocess.run([
             "ffmpeg", "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=0.24",
+            "-f", "lavfi", "-i", "sine=f=1000:r=48000:d=0.24",
             "-vf", "format=yuv422p10le,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
             "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
             "-pix_fmt", "yuv422p10le",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
-            "-movflags", "+write_colr", "-an", str(src),
+            "-c:a", "pcm_s24le", "-timecode", "01:00:00:00",
+            "-movflags", "+write_colr", str(src),
         ], check=True)
 
-        # 1. Test y_curve + Filmic -> ProRes 422 HQ
+        # 1. Test y_curve + Filmic -> ProRes 422 HQ (with audio + timecode preserved)
         r1 = td / "recipe_filmic.json"
         r1.write_text(json.dumps({
             "repair": None,
@@ -60,6 +63,8 @@ def main() -> None:
         j1 = json.loads(rep1.read_text())
         assert j1["decode_ok"], "Filmic output failed decode_ok"
         assert j1["ffprobe"]["color_space"] == "bt709", f"Bad colorspace: {j1['ffprobe']}"
+        assert j1["media_meta"]["has_audio"], f"Audio dropped: {j1['media_meta']}"
+        assert j1["media_meta"]["timecode"] == "01:00:00:00", f"Timecode dropped: {j1['media_meta']}"
 
         # 2. Test cdl_soft_toe + Roughen (B) -> DNxHR HQX + Review MP4
         r2 = td / "recipe_roughen.json"
@@ -90,8 +95,40 @@ def main() -> None:
         j2 = json.loads(rep2.read_text())
         assert j2["decode_ok"], "Roughen+DNxHR output failed decode_ok"
         assert j2["ffprobe"]["codec_name"] == "dnxhd", f"Expected dnxhd, got {j2['ffprobe']}"
+        assert j2["media_meta"]["has_audio"], f"DNxHR audio dropped: {j2['media_meta']}"
 
-    print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + filmic + roughen B + BT.709 tags verified.")
+        # 3. Test OCIO chained pipeline: Rec.709 -> ACEScg -> CDL -> Rec.709 -> ProRes 422 HQ
+        r3 = td / "recipe_ocio.json"
+        r3.write_text(json.dumps({
+            "repair": None,
+            "firelight": None,
+            "grade": {
+                "type": "ocio",
+                "config": "studio-config-latest",
+                "steps": [
+                    {"op": "colorspace", "src": "Gamma 2.4 Encoded Rec.709", "dst": "ACEScg"},
+                    {"op": "cdl", "slope": [1.05, 1.0, 0.95], "offset": [0.0, 0.0, 0.0], "power": [1.0, 1.0, 1.0], "sat": 1.05},
+                    {"op": "colorspace", "src": "ACEScg", "dst": "Gamma 2.4 Encoded Rec.709"},
+                ],
+            },
+            "filmic": None,
+            "deliver": {"codec": "prores422hq"},
+        }))
+        out3 = td / "out_ocio.mov"
+        rep3 = td / "rep3.json"
+        subprocess.run([
+            sys.executable, str(HERE / "finish_clip.py"),
+            "--input", str(src), "--output", str(out3),
+            "--recipe", str(r3), "--report", str(rep3), "--threads", "2",
+        ], check=True)
+        j3 = json.loads(rep3.read_text())
+        assert j3["decode_ok"], "OCIO output failed decode_ok"
+        assert j3["ffprobe"]["pix_fmt"] == "yuv422p10le", f"Bad pix_fmt: {j3['ffprobe']}"
+        assert j3["ffprobe"]["color_space"] == "bt709", f"Bad colorspace: {j3['ffprobe']}"
+        assert j3["media_meta"]["has_audio"], f"OCIO audio dropped: {j3['media_meta']}"
+        assert j3["media_meta"]["timecode"] == "01:00:00:00", f"OCIO timecode dropped: {j3['media_meta']}"
+
+    print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + OCIO + filmic + roughen B + BT.709 + audio/TC verified.")
 
 
 if __name__ == "__main__":
