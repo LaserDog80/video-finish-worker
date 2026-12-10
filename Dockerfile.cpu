@@ -15,7 +15,8 @@ RUN apt-get update -qq && \
 RUN pip install --no-cache-dir \
     "numpy==2.2.6" \
     "opencv-python-headless==4.11.0.86" \
-    "pillow==11.2.1"
+    "pillow==11.2.1" \
+    "opencolorio==2.6.0"
 
 WORKDIR /opt/video-finish
 COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py pod_worker.py self_test.py /opt/video-finish/
