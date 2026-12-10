@@ -128,7 +128,40 @@ def main() -> None:
         assert j3["media_meta"]["has_audio"], f"OCIO audio dropped: {j3['media_meta']}"
         assert j3["media_meta"]["timecode"] == "01:00:00:00", f"OCIO timecode dropped: {j3['media_meta']}"
 
-    print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + OCIO + filmic + roughen B + BT.709 + audio/TC verified.")
+        # 4. Test OCIO guardrailed reference-image match + 16-bit pre_deband
+        from PIL import Image
+        ref_img = td / "ref_still.png"
+        Image.new("RGB", (64, 64), (110, 45, 130)).save(ref_img)
+        r4 = td / "recipe_ocio_ref.json"
+        r4.write_text(json.dumps({
+            "repair": None,
+            "firelight": None,
+            "grade": {
+                "type": "ocio",
+                "ref_image": str(ref_img),
+                "pre_deband": True,
+                "strength": 0.85,
+                "highlight_rolloff": 0.68,
+                "max_slope": 1.45,
+                "skin_protect": 0.65,
+            },
+            "filmic": None,
+            "deliver": {"codec": "prores422hq"},
+        }))
+        out4 = td / "out_ocio_ref.mov"
+        rep4 = td / "rep4.json"
+        subprocess.run([
+            sys.executable, str(HERE / "finish_clip.py"),
+            "--input", str(src), "--output", str(out4),
+            "--recipe", str(r4), "--report", str(rep4), "--threads", "2",
+        ], check=True)
+        j4 = json.loads(rep4.read_text())
+        assert j4["decode_ok"], "OCIO ref-match output failed decode_ok"
+        assert j4["ffprobe"]["pix_fmt"] == "yuv422p10le", f"Bad pix_fmt: {j4['ffprobe']}"
+        assert j4["media_meta"]["has_audio"], f"OCIO ref-match audio dropped: {j4['media_meta']}"
+        assert j4["media_meta"]["timecode"] == "01:00:00:00", f"OCIO ref-match timecode dropped: {j4['media_meta']}"
+
+    print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
 
 
 if __name__ == "__main__":
