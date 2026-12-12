@@ -20,11 +20,12 @@ Every stage is independently toggleable (`null` = skipped):
 }
 ```
 
-### Optical stages (`haze`, `rack_focus`, `dust`, `anamorphic`)
-Optional float32 linear BT.709 stages powered by `cyclops-optics` (loaded from stage `repo`, `CYCLOPS_OPTICS_REPO`, `cyclops_optics_tgz` in `pod_worker.py`, or an installed `optics` package). They run after `repair`/`firelight` and before `grade`/`filmic`.
+### Optical stages (`firelight`, `haze`, `rack_focus`, `dust`, `anamorphic`)
+Optional float32 linear BT.709 stages powered by `cyclops-optics` (loaded from stage `repo`, `CYCLOPS_OPTICS_REPO`, `cyclops_optics_tgz` in `pod_worker.py`, or an installed `optics` package). They run after `repair` and before `grade`/`filmic` in physical order (`firelight` -> `haze` -> `rack_focus` -> `dust` -> `anamorphic`).
 
+- When `firelight` specifies `"engine": "optics"` (or a `preset` such as `"candle"`, `"hearth"`, `"torch"`, `"ember_glow"` without legacy `settings`/`settings_path`), `finish_clip.py` runs `optics.firelight` and automatically forwards its generated flicker curve to downstream `dust` unless `dust` already provides `firelight_npz`.
 - When `anamorphic` is active (`strength > 0`), `finish_clip.py` automatically suppresses duplicate spherical `ca_strength`, `glare_strength`, and `vignette_strength` in `filmic_finish.py` unless explicitly overridden in `filmic.overrides`, and logs `filmic_suppressed` in the report JSON.
-- `haze`, `rack_focus`, `dust`, and `anamorphic` accept either explicit `.npz` paths (`depth_npz`, `camera_npz`, `firelight_npz`) or a `clip_cache` folder containing `depth_da2_f16.npz`, `camera.npz`, and `firelight_field.npz`.
+- `firelight`, `haze`, `rack_focus`, `dust`, and `anamorphic` accept either explicit `.npz` paths (`depth_npz`, `camera_npz`, `firelight_npz`) or a `clip_cache` folder containing `depth_da2_f16.npz`, `camera.npz`, and `firelight_field.npz`.
 
 ### OpenColorIO (`grade.type = "ocio"`)
 Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-config-latest` / `cg-config-latest`) or a custom `.ocio` file, preserving 10-bit ProRes 422 HQ, BT.709 tags, audio, and timecode:
@@ -48,11 +49,8 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
   ```
 
 ### Firelight stage options
-- `settings` (dict) or `settings_path`: passed to `firelight.py --settings`.
-- `workers` (int, optional): frame threads for firelight. Default `min(--threads, 4)`. Budget about 250 MB RAM per worker at 1080p.
-- `analysis_cache` (bool, default `true`): reuse per-input analysis across jobs on the same machine.
-
-Both are speed-only and are passed only when the supplied `firelight.py` supports them, so older firelight archives still run.
+- **Cyclops Optics mode:** `"engine": "optics"` with `"preset": "candle" | "hearth" | "torch" | "ember_glow"` (plus optional parameter overrides, `depth_npz`, `camera_npz`, `clip_cache`).
+- **Legacy `firelight-video` mode:** `settings` (dict) or `settings_path` passed to `firelight.py --settings`, plus optional `workers` (default `min(--threads, 4)`) and `analysis_cache` (default `true`). Both flags are passed only when the supplied `firelight.py` supports them.
 
 ## Public GHCR Images
 - `ghcr.io/laserdog80/video-finish-worker:cpu` — slim Python 3.13 + FFmpeg 7.1 + OpenCV/NumPy/Pillow

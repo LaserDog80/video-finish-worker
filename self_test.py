@@ -174,7 +174,7 @@ def main() -> None:
             r5 = td / "recipe_optics.json"
             r5.write_text(json.dumps({
                 "repair": None,
-                "firelight": None,
+                "firelight": {"engine": "optics", "preset": "hearth", "depth_npz": str(depth_npz)},
                 "haze": {"preset": "arid_dust_haze", "depth_npz": str(depth_npz)},
                 "rack_focus": {"preset": "portrait_shallow", "depth_npz": str(depth_npz)},
                 "dust": {"preset": "candlelit_interior", "depth_npz": str(depth_npz), "mote_count": 32},
@@ -192,7 +192,7 @@ def main() -> None:
             ], check=True)
             j5 = json.loads(rep5.read_text())
             assert j5["decode_ok"], "Optics output failed decode_ok"
-            for key in ("haze_s", "rack_focus_s", "dust_s", "anamorphic_s", "filmic_s"):
+            for key in ("firelight_s", "haze_s", "rack_focus_s", "dust_s", "anamorphic_s", "filmic_s"):
                 assert key in j5["timings"], f"Missing timing {key}: {j5['timings']}"
             assert j5.get("filmic_suppressed") == {
                 "ca_strength": 0.0,
