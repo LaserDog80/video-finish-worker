@@ -161,6 +161,48 @@ def main() -> None:
         assert j4["media_meta"]["has_audio"], f"OCIO ref-match audio dropped: {j4['media_meta']}"
         assert j4["media_meta"]["timecode"] == "01:00:00:00", f"OCIO ref-match timecode dropped: {j4['media_meta']}"
 
+        # 5. Optional cyclops-optics stages (when CYCLOPS_OPTICS_REPO is provided)
+        import os
+        optics_repo = os.environ.get("CYCLOPS_OPTICS_REPO")
+        if optics_repo and (Path(optics_repo) / "optics" / "__init__.py").is_file():
+            import numpy as np
+            depth_npz = td / "depth_da2_f16.npz"
+            d_arr = np.full((6, 36, 64), 0.05, dtype=np.float16)
+            d_arr[:, 22:, :] = 0.85
+            np.savez(depth_npz, depth_stab=d_arr, shape=np.array([36, 64], dtype=np.int32))
+
+            r5 = td / "recipe_optics.json"
+            r5.write_text(json.dumps({
+                "repair": None,
+                "firelight": None,
+                "rack_focus": {"preset": "portrait_shallow", "depth_npz": str(depth_npz)},
+                "dust": {"preset": "candlelit_interior", "depth_npz": str(depth_npz), "mote_count": 32},
+                "anamorphic": {"preset": "subtle-broadcast"},
+                "grade": None,
+                "filmic": {"mode": "filmic", "preset": "neutral-35mm", "seed": 42},
+                "deliver": {"codec": "prores422hq"},
+            }))
+            out5 = td / "out_optics.mov"
+            rep5 = td / "rep5.json"
+            subprocess.run([
+                sys.executable, str(HERE / "finish_clip.py"),
+                "--input", str(src), "--output", str(out5),
+                "--recipe", str(r5), "--report", str(rep5), "--threads", "2",
+            ], check=True)
+            j5 = json.loads(rep5.read_text())
+            assert j5["decode_ok"], "Optics output failed decode_ok"
+            for key in ("rack_focus_s", "dust_s", "anamorphic_s", "filmic_s"):
+                assert key in j5["timings"], f"Missing timing {key}: {j5['timings']}"
+            assert j5.get("filmic_suppressed") == {
+                "ca_strength": 0.0,
+                "glare_strength": 0.0,
+                "vignette_strength": 0.0,
+            }, f"Unexpected filmic_suppressed: {j5.get('filmic_suppressed')}"
+            assert j5["ffprobe"]["pix_fmt"] == "yuv422p10le"
+            assert j5["ffprobe"]["color_space"] == "bt709"
+            assert j5["media_meta"]["has_audio"]
+            assert j5["media_meta"]["timecode"] == "01:00:00:00"
+
     print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
 
 

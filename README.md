@@ -8,13 +8,22 @@ Every stage is independently toggleable (`null` = skipped):
 
 ```json
 {
-  "repair":    { "deband_luma": 0.006, "deband_chroma": 0.016, "deband_range": 20 },
-  "firelight": { "settings": { "...": "..." } },
-  "grade":     { "type": "y_curve" | "cdl_soft_toe" | "cube" | "ocio" | "none" },
-  "filmic":    { "mode": "filmic" | "roughen" | "none", "preset": "night-35mm", "level": "B", "seed": 42 },
-  "deliver":   { "codec": "prores422hq" | "dnxhr_hqx", "preserve_audio": true, "preserve_timecode": true }
+  "repair":     { "deband_luma": 0.006, "deband_chroma": 0.016, "deband_range": 20 },
+  "firelight":  { "settings": { "...": "..." } },
+  "rack_focus": { "preset": "sh058_v003", "depth_npz": "/path/to/depth_da2_f16.npz" },
+  "dust":       { "preset": "candlelit_interior", "clip_cache": "/path/to/clip_cache/<hash>" },
+  "anamorphic": { "preset": "panavision-c", "strength": 1.0 },
+  "grade":      { "type": "y_curve" | "cdl_soft_toe" | "cube" | "ocio" | "none" },
+  "filmic":     { "mode": "filmic" | "roughen" | "none", "preset": "night-35mm", "level": "B", "seed": 42 },
+  "deliver":    { "codec": "prores422hq" | "dnxhr_hqx", "preserve_audio": true, "preserve_timecode": true }
 }
 ```
+
+### Optical stages (`rack_focus`, `dust`, `anamorphic`)
+Optional float32 linear BT.709 stages powered by `cyclops-optics` (loaded from stage `repo`, `CYCLOPS_OPTICS_REPO`, `cyclops_optics_tgz` in `pod_worker.py`, or an installed `optics` package). They run after `repair`/`firelight` and before `grade`/`filmic`.
+
+- When `anamorphic` is active (`strength > 0`), `finish_clip.py` automatically suppresses duplicate spherical `ca_strength`, `glare_strength`, and `vignette_strength` in `filmic_finish.py` unless explicitly overridden in `filmic.overrides`, and logs `filmic_suppressed` in the report JSON.
+- `rack_focus`, `dust`, and `anamorphic` accept either explicit `.npz` paths (`depth_npz`, `camera_npz`, `firelight_npz`) or a `clip_cache` folder containing `depth_da2_f16.npz`, `camera.npz`, and `firelight_field.npz`.
 
 ### OpenColorIO (`grade.type = "ocio"`)
 Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-config-latest` / `cg-config-latest`) or a custom `.ocio` file, preserving 10-bit ProRes 422 HQ, BT.709 tags, audio, and timecode:
