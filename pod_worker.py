@@ -48,6 +48,9 @@ def run_one_job(job: dict, threads: int) -> dict:
     recipe = dict(job["recipe"])
     if recipe.get("firelight"):
         recipe["firelight"] = dict(recipe["firelight"], repo=str(WORK / "firelight"))
+    for opt_stage in ("haze", "rack_focus", "dust", "anamorphic"):
+        if recipe.get(opt_stage) and (WORK / "cyclops_optics").is_dir():
+            recipe[opt_stage] = dict(recipe[opt_stage], repo=str(WORK / "cyclops_optics"))
     recipe_path = WORK / f"{jid}_recipe.json"
     recipe_path.write_text(json.dumps(recipe, indent=2))
 
@@ -95,7 +98,7 @@ def main() -> None:
     threads = int(spec.get("threads", 4))
     say("Worker started | round:", spec["round"], "| max_workers:", max_workers, "| threads/job:", threads)
 
-    # 1. Unpack firelight archive if needed
+    # 1. Unpack firelight and optional cyclops_optics archives if needed
     if spec.get("firelight_tgz"):
         fl_dir = WORK / "firelight"
         if not (fl_dir / "firelight.py").exists():
@@ -105,6 +108,16 @@ def main() -> None:
             fl_dir.mkdir(parents=True, exist_ok=True)
             subprocess.run(["tar", "-xzf", str(fl_tgz), "-C", str(fl_dir)], check=True)
             say("Unpacked firelight.")
+
+    if spec.get("cyclops_optics_tgz"):
+        op_dir = WORK / "cyclops_optics"
+        if not (op_dir / "optics" / "__init__.py").exists():
+            say("Downloading cyclops_optics archive...")
+            op_tgz = WORK / "cyclops_optics.tgz"
+            curl_get(spec["cyclops_optics_tgz"], op_tgz)
+            op_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["tar", "-xzf", str(op_tgz), "-C", str(op_dir)], check=True)
+            say("Unpacked cyclops_optics.")
 
     # 2. Download unique source inputs once
     unique_inputs = {}

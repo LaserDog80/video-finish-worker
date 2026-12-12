@@ -428,25 +428,181 @@ def run_grade(src: Path, dst: Path, cfg: Dict[str, Any], threads: int, workdir: 
         raise ValueError(f"Unsupported grade type: {gtype}")
 
 
-def run_filmic(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+def _ensure_optics_importable(repo_hint: Optional[str] = None) -> None:
+    """Make the private cyclops-optics `optics` package importable from stage config, env, or sibling folder."""
+    candidates = []
+    if repo_hint:
+        candidates.append(Path(repo_hint))
+    env_repo = os.environ.get("CYCLOPS_OPTICS_REPO")
+    if env_repo:
+        candidates.append(Path(env_repo))
+    candidates.extend([HERE / "cyclops_optics", Path("/work/job/cyclops_optics")])
+    for cand in candidates:
+        if (cand / "optics" / "__init__.py").is_file():
+            s = str(cand.resolve())
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            return
+    try:
+        __import__("optics")
+    except ImportError as exc:
+        raise ImportError(
+            "cyclops-optics package not found; supply 'repo' in stage config, set CYCLOPS_OPTICS_REPO, "
+            "or provide cyclops_optics_tgz in pod_worker jobs.json"
+        ) from exc
+
+
+def _resolve_clip_cache_paths(cfg: Dict[str, Any]) -> Dict[str, Optional[Path]]:
+    """Resolve optional depth/camera/firelight .npz paths directly or from a clip_cache directory."""
+    cache_dir = Path(cfg["clip_cache"]) if cfg.get("clip_cache") else None
+    def _pick(key: str, default_name: str) -> Optional[Path]:
+        if cfg.get(key):
+            return Path(cfg[key])
+        if cache_dir is not None:
+            cand = cache_dir / default_name
+            if cand.is_file():
+                return cand
+        return None
+    return {
+        "depth_npz": _pick("depth_npz", "depth_da2_f16.npz"),
+        "camera_npz": _pick("camera_npz", "camera.npz"),
+        "firelight_npz": _pick("firelight_npz", "firelight_field.npz"),
+    }
+
+
+def _strip_stage_meta(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    meta_keys = {"repo", "clip_cache", "depth_npz", "camera_npz", "firelight_npz", "device", "max_frames"}
+    return {k: v for k, v in cfg.items() if k not in meta_keys}
+
+
+def run_haze(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    _ensure_optics_importable(cfg.get("repo"))
+    from optics.haze import process_video_haze, resolve_haze_config
+
+    paths = _resolve_clip_cache_paths(cfg)
+    hcfg = resolve_haze_config(_strip_stage_meta(cfg))
+    log(f"Stage 2a [HAZE]: preset={cfg.get('preset', 'custom')}, density={hcfg.density}, start_distance={hcfg.start_distance}")
+    rep = process_video_haze(
+        src,
+        dst,
+        hcfg,
+        codec="prores422hq",
+        depth_npz=paths["depth_npz"],
+        max_frames=cfg.get("max_frames"),
+        threads=threads,
+        device=cfg.get("device"),
+    )
+    if not rep.get("decode_ok"):
+        raise RuntimeError(f"haze output failed decode check: {dst}")
+
+
+def run_rack_focus(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    _ensure_optics_importable(cfg.get("repo"))
+    from optics.rack_focus import process_video_rack_focus, resolve_rack_focus_config
+
+    paths = _resolve_clip_cache_paths(cfg)
+    if paths["depth_npz"] is None:
+        raise ValueError("rack_focus stage requires 'depth_npz' or a 'clip_cache' containing depth_da2_f16.npz")
+    rcfg = resolve_rack_focus_config(_strip_stage_meta(cfg))
+    log(f"Stage 2b [RACK_FOCUS]: preset={cfg.get('preset', 'custom')}, bg_max_radius_px={rcfg.bg_max_radius_px}")
+    rep = process_video_rack_focus(
+        src,
+        dst,
+        rcfg,
+        depth_npz=paths["depth_npz"],
+        codec="prores422hq",
+        max_frames=cfg.get("max_frames"),
+        threads=threads,
+        device=cfg.get("device"),
+    )
+    if not rep.get("decode_ok"):
+        raise RuntimeError(f"rack_focus output failed decode check: {dst}")
+
+
+def run_dust(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    _ensure_optics_importable(cfg.get("repo"))
+    from optics.dust import process_video_dust, resolve_dust_config
+
+    paths = _resolve_clip_cache_paths(cfg)
+    dcfg = resolve_dust_config(_strip_stage_meta(cfg))
+    log(f"Stage 2c [DUST]: preset={cfg.get('preset', 'custom')}, motes={dcfg.mote_count}")
+    rep = process_video_dust(
+        src,
+        dst,
+        dcfg,
+        codec="prores422hq",
+        depth_npz=paths["depth_npz"],
+        camera_npz=paths["camera_npz"],
+        firelight_npz=paths["firelight_npz"],
+        max_frames=cfg.get("max_frames"),
+        threads=threads,
+        device=cfg.get("device"),
+    )
+    if not rep.get("decode_ok"):
+        raise RuntimeError(f"dust output failed decode check: {dst}")
+
+
+def run_anamorphic(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> Dict[str, float]:
+    _ensure_optics_importable(cfg.get("repo"))
+    from optics.anamorphic import (
+        filmic_suppression_overrides,
+        process_video_anamorphic,
+        resolve_anamorphic_config,
+    )
+
+    paths = _resolve_clip_cache_paths(cfg)
+    acfg = resolve_anamorphic_config(_strip_stage_meta(cfg))
+    log(f"Stage 2d [ANAMORPHIC]: preset={cfg.get('preset', 'custom')}, squeeze={acfg.squeeze}, strength={acfg.strength}")
+    rep = process_video_anamorphic(
+        src,
+        dst,
+        acfg,
+        codec="prores422hq",
+        depth_npz=paths["depth_npz"],
+        max_frames=cfg.get("max_frames"),
+        threads=threads,
+        device=cfg.get("device"),
+    )
+    if not rep.get("decode_ok"):
+        raise RuntimeError(f"anamorphic output failed decode check: {dst}")
+    return filmic_suppression_overrides(acfg)
+
+
+def run_filmic(
+    src: Path,
+    dst: Path,
+    cfg: Dict[str, Any],
+    threads: int,
+    auto_suppress: Optional[Dict[str, float]] = None,
+) -> Dict[str, float]:
     mode = cfg.get("mode", "filmic")
     if mode == "none":
         shutil.copyfile(src, dst)
-        return
+        return {}
 
     info = probe_video(src)
     w, h = int(info["width"]), int(info["height"])
     fps = info["r_frame_rate"]
     nb = int(info.get("nb_frames") or 0)
     seed = int(cfg.get("seed", 42))
+    applied_suppression: Dict[str, float] = {}
 
     if mode == "filmic":
+        from dataclasses import replace as dc_replace
         import filmic_finish as ff_mod
         preset = cfg.get("preset", "night-35mm")
-        fcfg = ff_mod.PRESETS[preset]
-        for k, v in cfg.get("overrides", {}).items():
+        fcfg = dc_replace(ff_mod.PRESETS[preset])
+        user_overrides = dict(cfg.get("overrides") or {})
+        if auto_suppress:
+            for k, v in auto_suppress.items():
+                if k not in user_overrides and hasattr(fcfg, k):
+                    setattr(fcfg, k, v)
+                    applied_suppression[k] = v
+        for k, v in user_overrides.items():
             if hasattr(fcfg, k):
                 setattr(fcfg, k, v)
+        if applied_suppression:
+            log(f"Stage 4 [FILMIC]: auto-suppressed duplicate optical knobs for anamorphic: {applied_suppression}")
         log(f"Stage 4 [FILMIC]: mode=filmic, preset={preset}, {w}x{h} @ {fps}, seed={seed}")
         engine = ff_mod.FilmicProcessor(w, h, fcfg, seed=seed)
     elif mode == "roughen":
@@ -490,6 +646,7 @@ def run_filmic(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
         enc.stdin.close()
         if dec.wait() != 0 or enc.wait() != 0:
             raise RuntimeError("Filmic pipe failed")
+    return applied_suppression
 
 
 def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None) -> None:
@@ -526,6 +683,8 @@ def main() -> None:
 
     stage_telemetry: Dict[str, Any] = {}
     stage_timings: Dict[str, float] = {}
+    anamorphic_suppression: Dict[str, float] = {}
+    filmic_suppressed: Dict[str, float] = {}
 
     with tempfile.TemporaryDirectory(prefix="finish_clip_") as td:
         wd = Path(td)
@@ -548,6 +707,38 @@ def main() -> None:
             stage_telemetry["firelight"] = frame_telemetry(nxt)
             cur = nxt
 
+        if recipe.get("haze"):
+            ts = time.time()
+            nxt = wd / "02a_haze.mov"
+            run_haze(cur, nxt, recipe["haze"], args.threads)
+            stage_timings["haze_s"] = round(time.time() - ts, 2)
+            stage_telemetry["haze"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("rack_focus"):
+            ts = time.time()
+            nxt = wd / "02b_rack_focus.mov"
+            run_rack_focus(cur, nxt, recipe["rack_focus"], args.threads)
+            stage_timings["rack_focus_s"] = round(time.time() - ts, 2)
+            stage_telemetry["rack_focus"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("dust"):
+            ts = time.time()
+            nxt = wd / "02c_dust.mov"
+            run_dust(cur, nxt, recipe["dust"], args.threads)
+            stage_timings["dust_s"] = round(time.time() - ts, 2)
+            stage_telemetry["dust"] = frame_telemetry(nxt)
+            cur = nxt
+
+        if recipe.get("anamorphic"):
+            ts = time.time()
+            nxt = wd / "02d_anamorphic.mov"
+            anamorphic_suppression = run_anamorphic(cur, nxt, recipe["anamorphic"], args.threads)
+            stage_timings["anamorphic_s"] = round(time.time() - ts, 2)
+            stage_telemetry["anamorphic"] = frame_telemetry(nxt)
+            cur = nxt
+
         if recipe.get("grade") and recipe["grade"].get("type", "none") != "none":
             ts = time.time()
             nxt = wd / "03_graded.mov"
@@ -559,7 +750,9 @@ def main() -> None:
         if recipe.get("filmic") and recipe["filmic"].get("mode", "none") != "none":
             ts = time.time()
             nxt = wd / "04_filmic.mov"
-            run_filmic(cur, nxt, recipe["filmic"], args.threads)
+            filmic_suppressed = run_filmic(
+                cur, nxt, recipe["filmic"], args.threads, auto_suppress=anamorphic_suppression
+            )
             stage_timings["filmic_s"] = round(time.time() - ts, 2)
             stage_telemetry["filmic"] = frame_telemetry(nxt)
             cur = nxt
@@ -626,6 +819,8 @@ def main() -> None:
         "sha256": sha256_file(args.output),
         "telemetry": stage_telemetry,
     }
+    if filmic_suppressed:
+        report["filmic_suppressed"] = filmic_suppressed
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2))
