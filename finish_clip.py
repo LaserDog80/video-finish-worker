@@ -195,7 +195,42 @@ def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
     log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({red_pct:+.1f}%)")
 
 
-def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, threads: int) -> None:
+def _is_optics_firelight(cfg: Dict[str, Any]) -> bool:
+    if cfg.get("engine") == "optics":
+        return True
+    return bool(cfg.get("preset") and not cfg.get("settings") and not cfg.get("settings_path"))
+
+
+def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, threads: int) -> Optional[Path]:
+    if _is_optics_firelight(cfg):
+        _ensure_optics_importable(cfg.get("repo"))
+        from optics.firelight import process_video_firelight, resolve_firelight_config
+
+        paths = _resolve_clip_cache_paths(cfg)
+        clean_cfg = {k: v for k, v in _strip_stage_meta(cfg).items() if k != "engine"}
+        flcfg = resolve_firelight_config(clean_cfg)
+        flicker_npz = workdir / f"firelight_flicker_{uuid.uuid4().hex[:8]}.npz"
+        log(
+            f"Stage 2 [FIRELIGHT/optics]: preset={cfg.get('preset', 'custom')}, "
+            f"amplitude={flcfg.amplitude}, rate={flcfg.rate}"
+        )
+        rep = process_video_firelight(
+            src,
+            dst,
+            flcfg,
+            codec="prores422hq",
+            depth_npz=paths["depth_npz"],
+            camera_npz=paths["camera_npz"],
+            firelight_npz=paths["firelight_npz"],
+            flicker_out_npz=flicker_npz,
+            max_frames=cfg.get("max_frames"),
+            threads=threads,
+            device=cfg.get("device"),
+        )
+        if not rep.get("decode_ok"):
+            raise RuntimeError(f"firelight/optics output failed decode check: {dst}")
+        return flicker_npz
+
     ensure_homebrew_ffmpeg_symlink()
     fl_repo = Path(cfg.get("repo") or HERE / "firelight")
     fl_script = fl_repo / "firelight.py"
@@ -209,7 +244,7 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
     elif cfg.get("settings_path"):
         shutil.copyfile(cfg["settings_path"], settings_path)
     else:
-        raise ValueError("firelight stage requires 'settings' dict or 'settings_path'")
+        raise ValueError("firelight stage requires 'settings' dict, 'settings_path', or optics 'preset'/'engine':'optics'")
 
     out_dir = fl_repo / "renders" / f"fc_{os.getpid()}_{uid}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -261,6 +296,7 @@ def run_firelight(src: Path, dst: Path, cfg: Dict[str, Any], workdir: Path, thre
         ], check=True)
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+    return None
 
 
 def sample_rgb_frames(path: Path, max_samples: int = 4) -> np.ndarray:
@@ -699,10 +735,11 @@ def main() -> None:
             stage_telemetry["repair"] = frame_telemetry(nxt)
             cur = nxt
 
+        firelight_flicker_npz: Optional[Path] = None
         if recipe.get("firelight"):
             ts = time.time()
             nxt = wd / "02_firelight.mov"
-            run_firelight(cur, nxt, recipe["firelight"], wd, args.threads)
+            firelight_flicker_npz = run_firelight(cur, nxt, recipe["firelight"], wd, args.threads)
             stage_timings["firelight_s"] = round(time.time() - ts, 2)
             stage_telemetry["firelight"] = frame_telemetry(nxt)
             cur = nxt
@@ -726,7 +763,10 @@ def main() -> None:
         if recipe.get("dust"):
             ts = time.time()
             nxt = wd / "02c_dust.mov"
-            run_dust(cur, nxt, recipe["dust"], args.threads)
+            dust_cfg = dict(recipe["dust"])
+            if firelight_flicker_npz is not None and not dust_cfg.get("firelight_npz"):
+                dust_cfg["firelight_npz"] = str(firelight_flicker_npz)
+            run_dust(cur, nxt, dust_cfg, args.threads)
             stage_timings["dust_s"] = round(time.time() - ts, 2)
             stage_telemetry["dust"] = frame_telemetry(nxt)
             cur = nxt

@@ -47,7 +47,15 @@ def run_one_job(job: dict, threads: int) -> dict:
 
     recipe = dict(job["recipe"])
     if recipe.get("firelight"):
-        recipe["firelight"] = dict(recipe["firelight"], repo=str(WORK / "firelight"))
+        fl_cfg = recipe["firelight"]
+        is_optics_fl = (
+            fl_cfg.get("engine") == "optics"
+            or (fl_cfg.get("preset") and not fl_cfg.get("settings") and not fl_cfg.get("settings_path"))
+        )
+        if is_optics_fl and (WORK / "cyclops_optics").is_dir():
+            recipe["firelight"] = dict(fl_cfg, repo=str(WORK / "cyclops_optics"))
+        else:
+            recipe["firelight"] = dict(fl_cfg, repo=str(WORK / "firelight"))
     for opt_stage in ("haze", "rack_focus", "dust", "anamorphic"):
         if recipe.get(opt_stage) and (WORK / "cyclops_optics").is_dir():
             recipe[opt_stage] = dict(recipe[opt_stage], repo=str(WORK / "cyclops_optics"))
