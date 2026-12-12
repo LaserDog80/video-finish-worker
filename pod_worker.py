@@ -48,7 +48,7 @@ def run_one_job(job: dict, threads: int) -> dict:
     recipe = dict(job["recipe"])
     if recipe.get("firelight"):
         recipe["firelight"] = dict(recipe["firelight"], repo=str(WORK / "firelight"))
-    for opt_stage in ("rack_focus", "dust", "anamorphic"):
+    for opt_stage in ("haze", "rack_focus", "dust", "anamorphic"):
         if recipe.get(opt_stage) and (WORK / "cyclops_optics").is_dir():
             recipe[opt_stage] = dict(recipe[opt_stage], repo=str(WORK / "cyclops_optics"))
     recipe_path = WORK / f"{jid}_recipe.json"

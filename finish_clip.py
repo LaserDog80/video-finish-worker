@@ -475,6 +475,27 @@ def _strip_stage_meta(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in cfg.items() if k not in meta_keys}
 
 
+def run_haze(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+    _ensure_optics_importable(cfg.get("repo"))
+    from optics.haze import process_video_haze, resolve_haze_config
+
+    paths = _resolve_clip_cache_paths(cfg)
+    hcfg = resolve_haze_config(_strip_stage_meta(cfg))
+    log(f"Stage 2a [HAZE]: preset={cfg.get('preset', 'custom')}, density={hcfg.density}, start_distance={hcfg.start_distance}")
+    rep = process_video_haze(
+        src,
+        dst,
+        hcfg,
+        codec="prores422hq",
+        depth_npz=paths["depth_npz"],
+        max_frames=cfg.get("max_frames"),
+        threads=threads,
+        device=cfg.get("device"),
+    )
+    if not rep.get("decode_ok"):
+        raise RuntimeError(f"haze output failed decode check: {dst}")
+
+
 def run_rack_focus(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
     _ensure_optics_importable(cfg.get("repo"))
     from optics.rack_focus import process_video_rack_focus, resolve_rack_focus_config
@@ -483,7 +504,7 @@ def run_rack_focus(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> N
     if paths["depth_npz"] is None:
         raise ValueError("rack_focus stage requires 'depth_npz' or a 'clip_cache' containing depth_da2_f16.npz")
     rcfg = resolve_rack_focus_config(_strip_stage_meta(cfg))
-    log(f"Stage 2a [RACK_FOCUS]: preset={cfg.get('preset', 'custom')}, bg_max_radius_px={rcfg.bg_max_radius_px}")
+    log(f"Stage 2b [RACK_FOCUS]: preset={cfg.get('preset', 'custom')}, bg_max_radius_px={rcfg.bg_max_radius_px}")
     rep = process_video_rack_focus(
         src,
         dst,
@@ -504,7 +525,7 @@ def run_dust(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
 
     paths = _resolve_clip_cache_paths(cfg)
     dcfg = resolve_dust_config(_strip_stage_meta(cfg))
-    log(f"Stage 2b [DUST]: preset={cfg.get('preset', 'custom')}, motes={dcfg.mote_count}")
+    log(f"Stage 2c [DUST]: preset={cfg.get('preset', 'custom')}, motes={dcfg.mote_count}")
     rep = process_video_dust(
         src,
         dst,
@@ -531,7 +552,7 @@ def run_anamorphic(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> D
 
     paths = _resolve_clip_cache_paths(cfg)
     acfg = resolve_anamorphic_config(_strip_stage_meta(cfg))
-    log(f"Stage 2c [ANAMORPHIC]: preset={cfg.get('preset', 'custom')}, squeeze={acfg.squeeze}, strength={acfg.strength}")
+    log(f"Stage 2d [ANAMORPHIC]: preset={cfg.get('preset', 'custom')}, squeeze={acfg.squeeze}, strength={acfg.strength}")
     rep = process_video_anamorphic(
         src,
         dst,
@@ -686,9 +707,17 @@ def main() -> None:
             stage_telemetry["firelight"] = frame_telemetry(nxt)
             cur = nxt
 
+        if recipe.get("haze"):
+            ts = time.time()
+            nxt = wd / "02a_haze.mov"
+            run_haze(cur, nxt, recipe["haze"], args.threads)
+            stage_timings["haze_s"] = round(time.time() - ts, 2)
+            stage_telemetry["haze"] = frame_telemetry(nxt)
+            cur = nxt
+
         if recipe.get("rack_focus"):
             ts = time.time()
-            nxt = wd / "02a_rack_focus.mov"
+            nxt = wd / "02b_rack_focus.mov"
             run_rack_focus(cur, nxt, recipe["rack_focus"], args.threads)
             stage_timings["rack_focus_s"] = round(time.time() - ts, 2)
             stage_telemetry["rack_focus"] = frame_telemetry(nxt)
@@ -696,7 +725,7 @@ def main() -> None:
 
         if recipe.get("dust"):
             ts = time.time()
-            nxt = wd / "02b_dust.mov"
+            nxt = wd / "02c_dust.mov"
             run_dust(cur, nxt, recipe["dust"], args.threads)
             stage_timings["dust_s"] = round(time.time() - ts, 2)
             stage_telemetry["dust"] = frame_telemetry(nxt)
@@ -704,7 +733,7 @@ def main() -> None:
 
         if recipe.get("anamorphic"):
             ts = time.time()
-            nxt = wd / "02c_anamorphic.mov"
+            nxt = wd / "02d_anamorphic.mov"
             anamorphic_suppression = run_anamorphic(cur, nxt, recipe["anamorphic"], args.threads)
             stage_timings["anamorphic_s"] = round(time.time() - ts, 2)
             stage_telemetry["anamorphic"] = frame_telemetry(nxt)
