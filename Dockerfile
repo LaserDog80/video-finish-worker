@@ -26,7 +26,7 @@ RUN pip install --no-cache-dir \
 RUN python3 -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights; raft_large(weights=Raft_Large_Weights.DEFAULT, progress=False)"
 
 WORKDIR /opt/video-finish
-COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py batch_repair.py pod_worker.py self_test.py /opt/video-finish/
+COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py batch_repair.py repairs.py pod_worker.py self_test.py /opt/video-finish/
 
 RUN python3 /opt/video-finish/self_test.py
 

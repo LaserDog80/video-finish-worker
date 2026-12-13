@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir \
     "opencolorio==2.6.0"
 
 WORKDIR /opt/video-finish
-COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py pod_worker.py self_test.py /opt/video-finish/
+COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py repairs.py pod_worker.py self_test.py /opt/video-finish/
 
 RUN python3 /opt/video-finish/self_test.py
 

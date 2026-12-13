@@ -204,7 +204,80 @@ def main() -> None:
             assert j5["media_meta"]["has_audio"]
             assert j5["media_meta"]["timecode"] == "01:00:00:00"
 
-    print("SELF_TEST_OK | ProRes + DNxHR + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
+        # 6. Test Phase 1 QC-parity repairs (conform + colour_tags + legalize_signal + luma_offset + audio_sync + audio_loudnorm)
+        import numpy as np
+        import re as _re
+        bad_src = td / "bad_qc_src.mkv"
+        # Build 75-frame (3.0s @ 25fps) clip with: missing colour tags, illegal luma/chroma spikes (BRNG > 0),
+        # odd width (159x90), non-zero start PTS (+1.0s), and loud clipping 1kHz sine audio (-3 dBFS)
+        bw, bh, bn = 158, 90, 75
+        raw_frames = []
+        for idx in range(bn):
+            y = np.full((bh, bw), 500, dtype="<u2")
+            y[0:12, :] = 1000  # super-white illegal excursion (> 940)
+            y[12:24, :] = 10   # sub-black illegal excursion (< 64)
+            uv = np.full((bh, bw), 512, dtype="<u2")
+            uv[0:10, :] = 1010 # illegal chroma (> 960)
+            raw_frames.append(y.tobytes() + uv.tobytes())
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-s", f"{bw}x{bh}", "-r", "24", "-i", "pipe:0",
+            "-f", "lavfi", "-i", "sine=f=1000:r=44100:d=3.125,volume=0.95",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-vf", "setpts=PTS+1.0/TB",
+            "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv422p10le",
+            "-c:a", "pcm_s16le", str(bad_src),
+        ], input=b"".join(raw_frames), check=True)
+
+        r6 = td / "recipe_qc_repairs.json"
+        r6.write_text(json.dumps({
+            "repairs": [
+                {"id": "repair.conform", "parameters": {"target_fps": "25/1", "target_width": 160, "target_height": 90, "reset_pts": True}},
+                {"id": "repair.colour_tags", "parameters": {"mode": "stamp_bt709_limited"}},
+                {"id": "repair.luma_offset", "parameters": {"offset": 0.02, "start_frame": 0, "end_frame": 10}},
+                {"id": "repair.legalize_signal", "parameters": {"mode": "soft_knee", "knee": 0.03}},
+                {"id": "repair.audio_sync", "parameters": {"offset_seconds": -0.05, "sample_rate": 48000}},
+                {"id": "repair.audio_loudnorm", "parameters": {"target_lufs": -23.0, "true_peak_max_dbtp": -1.0, "sample_rate": 48000}},
+            ],
+            "deliver": {"codec": "ffv1"},
+        }))
+        out6 = td / "out_qc_repaired.mkv"
+        mp46 = td / "out_qc_repaired.mp4"
+        rep6 = td / "rep6.json"
+        subprocess.run([
+            sys.executable, str(HERE / "finish_clip.py"),
+            "--input", str(bad_src), "--output", str(out6), "--review-mp4", str(mp46),
+            "--recipe", str(r6), "--report", str(rep6), "--threads", "2",
+        ], check=True)
+        j6 = json.loads(rep6.read_text())
+        assert j6["decode_ok"], "QC repaired output failed decode_ok"
+        assert j6["ffprobe"]["width"] == 160 and j6["ffprobe"]["height"] == 90, f"Bad geometry: {j6['ffprobe']}"
+        assert j6["ffprobe"]["r_frame_rate"] == "25/1", f"Bad fps: {j6['ffprobe']}"
+        assert j6["ffprobe"]["color_space"] == "bt709" and j6["ffprobe"]["color_range"] == "tv", f"Bad colour: {j6['ffprobe']}"
+        assert j6["repairs"]["pixel"]["illegal_samples_before"] > 0
+        assert j6["repairs"]["pixel"]["illegal_samples_after"] == 0
+        a_streams = j6["media_meta"]["audio_streams"]
+        assert len(a_streams) == 1 and a_streams[0]["codec_name"] == "pcm_s24le" and int(a_streams[0]["sample_rate"]) == 48000, f"Bad audio: {a_streams}"
+        # Independent BRNG == 0 check via signalstats on FFV1 output
+        brng_out = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(out6), "-map", "0:v:0", "-an",
+            "-vf", "signalstats=stat=brng,metadata=mode=print:file=-", "-f", "null", "-",
+        ], text=True)
+        brng_vals = [float(line.split("=", 1)[1]) for line in brng_out.splitlines() if line.startswith("lavfi.signalstats.BRNG=")]
+        assert brng_vals and max(brng_vals) == 0.0, f"Expected BRNG==0.0 after legalization, got max={max(brng_vals) if brng_vals else None}"
+        # Independent EBU R128 loudness check via loudnorm
+        ln_proc = subprocess.run([
+            "ffmpeg", "-v", "info", "-i", str(out6), "-map", "0:a:0", "-vn",
+            "-af", "loudnorm=print_format=json", "-f", "null", "-",
+        ], capture_output=True, text=True, check=True)
+        ln_m = _re.search(r'\{\s*"input_i".*?\}', ln_proc.stderr, _re.S)
+        assert ln_m, "Missing loudnorm verification output"
+        ln_data = json.loads(ln_m.group())
+        out_i, out_tp = float(ln_data["input_i"]), float(ln_data["input_tp"])
+        assert -25.0 <= out_i <= -21.0, f"Repaired integrated loudness out of range: {out_i} LUFS"
+        assert out_tp <= -0.5, f"Repaired true peak exceeded ceiling: {out_tp} dBTP"
+
+    print("SELF_TEST_OK | ProRes + DNxHR + FFV1 + QC repairs + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
 
 
 if __name__ == "__main__":

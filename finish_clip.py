@@ -692,7 +692,7 @@ def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path
         *BT709_IN_TAGS, "-i", str(src),
     ]
     if audio_src is not None:
-        cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a?", "-c:a", "copy"]
+        cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k"]
     else:
         cmd += ["-map", "0:v:0", "-an"]
     cmd += [
@@ -721,11 +721,29 @@ def main() -> None:
     stage_timings: Dict[str, float] = {}
     anamorphic_suppression: Dict[str, float] = {}
     filmic_suppressed: Dict[str, float] = {}
+    repairs_telemetry: Optional[Dict[str, Any]] = None
 
     with tempfile.TemporaryDirectory(prefix="finish_clip_") as td:
         wd = Path(td)
         cur = args.input
+        repaired_audio: Optional[Path] = None
         stage_telemetry["input"] = frame_telemetry(cur)
+
+        if recipe.get("repairs"):
+            import repairs as repairs_mod
+            ts = time.time()
+            nxt_v = wd / "00_qc_repaired.mkv"
+            nxt_a = wd / "00_qc_repaired_audio.mkv"
+            log(f"Stage 1a [QC REPAIRS]: {[s.get('id') for s in recipe['repairs']]}")
+            repairs_telemetry = repairs_mod.run_repairs(
+                cur, nxt_v, nxt_a, recipe["repairs"], wd, threads=args.threads
+            )
+            stage_timings["repairs_s"] = round(time.time() - ts, 2)
+            if repairs_telemetry.get("video_modified"):
+                cur = Path(repairs_telemetry["video_path"])
+                stage_telemetry["repairs"] = frame_telemetry(cur)
+            if repairs_telemetry.get("audio_path"):
+                repaired_audio = Path(repairs_telemetry["audio_path"])
 
         if recipe.get("repair"):
             ts = time.time()
@@ -802,10 +820,15 @@ def main() -> None:
         preserve_audio = bool(deliver_cfg.get("preserve_audio", True))
         preserve_timecode = bool(deliver_cfg.get("preserve_timecode", True))
         src_meta = probe_audio_and_timecode(args.input)
+        audio_src = repaired_audio if repaired_audio is not None else args.input
         want_audio = preserve_audio and src_meta["has_audio"]
         want_tc = src_meta["timecode"] if (preserve_timecode and src_meta["timecode"]) else None
 
-        tmp_out = args.output.with_suffix(".tmp.mov")
+        cur_probe = probe_video(cur)
+        cur_is_prores_hq = cur_probe.get("codec_name") == "prores" and cur_probe.get("pix_fmt") == "yuv422p10le"
+
+        out_ext = args.output.suffix or (".mkv" if deliver_codec == "ffv1" else ".mov")
+        tmp_out = args.output.with_suffix(".tmp" + out_ext)
         if deliver_codec == "dnxhr_hqx":
             log("Stage 5 [DELIVER]: encoding DNxHR HQX 10-bit 4:2:2 BT.709 master")
             cmd = [
@@ -813,7 +836,7 @@ def main() -> None:
                 *BT709_IN_TAGS, "-i", str(cur),
             ]
             if want_audio:
-                cmd += ["-i", str(args.input), "-map", "0:v:0", "-map", "1:a", "-c:a", "copy"]
+                cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a", "-c:a", "copy"]
             else:
                 cmd += ["-map", "0:v:0", "-an"]
             cmd += [
@@ -825,11 +848,47 @@ def main() -> None:
                 cmd += ["-timecode", want_tc]
             cmd += ["-movflags", "+write_colr", str(tmp_out)]
             subprocess.run(cmd, check=True)
+        elif deliver_codec == "ffv1":
+            log("Stage 5 [DELIVER]: encoding FFV1 lossless 10-bit 4:2:2 BT.709 master")
+            cmd = [
+                "ffmpeg", "-v", "error", "-y", "-threads", str(args.threads),
+                *BT709_IN_TAGS, "-i", str(cur),
+            ]
+            if want_audio:
+                cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a", "-c:a", "copy"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            cmd += [
+                "-vf", SETPARAMS_10BIT,
+                "-c:v", "ffv1", "-level", "3", "-slicecrc", "1",
+                "-pix_fmt", "yuv422p10le", "-field_order", "progressive", *BT709_OUT_TAGS,
+                str(tmp_out),
+            ]
+            subprocess.run(cmd, check=True)
+        elif not cur_is_prores_hq:
+            log(f"Stage 5 [DELIVER]: encoding ProRes 422 HQ 10-bit BT.709 master (audio={want_audio}, tc={want_tc})")
+            cmd = [
+                "ffmpeg", "-v", "error", "-y", "-threads", str(args.threads),
+                *BT709_IN_TAGS, "-i", str(cur),
+            ]
+            if want_audio:
+                cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a", "-c:a", "copy"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            cmd += [
+                "-vf", SETPARAMS_10BIT,
+                "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
+                "-pix_fmt", "yuv422p10le", "-field_order", "progressive", *BT709_OUT_TAGS,
+            ]
+            if want_tc:
+                cmd += ["-timecode", want_tc]
+            cmd += ["-movflags", "+write_colr", str(tmp_out)]
+            subprocess.run(cmd, check=True)
         elif want_audio or want_tc:
             log(f"Stage 5 [DELIVER]: remuxing ProRes 422 HQ master (audio={want_audio}, tc={want_tc})")
             cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(cur)]
             if want_audio:
-                cmd += ["-i", str(args.input), "-map", "0:v:0", "-map", "1:a", "-c:v", "copy", "-c:a", "copy"]
+                cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a", "-c:v", "copy", "-c:a", "copy"]
             else:
                 cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
             if want_tc:
@@ -843,7 +902,7 @@ def main() -> None:
         if args.review_mp4:
             ts = time.time()
             args.review_mp4.parent.mkdir(parents=True, exist_ok=True)
-            make_review_mp4(args.output, args.review_mp4, args.threads, audio_src=args.input)
+            make_review_mp4(args.output, args.review_mp4, args.threads, audio_src=audio_src if want_audio else None)
             stage_timings["review_mp4_s"] = round(time.time() - ts, 2)
 
     ok_master = decode_check(args.output)
@@ -859,6 +918,8 @@ def main() -> None:
         "sha256": sha256_file(args.output),
         "telemetry": stage_telemetry,
     }
+    if repairs_telemetry is not None:
+        report["repairs"] = repairs_telemetry
     if filmic_suppressed:
         report["filmic_suppressed"] = filmic_suppressed
     if args.report:
