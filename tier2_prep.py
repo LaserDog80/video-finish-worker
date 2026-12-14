@@ -89,11 +89,71 @@ def _ensure_optics_path(optics_repo: Optional[str | Path] = None) -> None:
             return
 
 
+def estimate_auto_ridge_split(depth0: np.ndarray, *, lo: float = 0.12, hi: float = 0.72) -> float:
+    """Estimate the foreground/background depth boundary on frame 0 via Otsu valley midpoint."""
+    d = np.clip(np.asarray(depth0, dtype=np.float32), 0.0, 1.0)
+    d_u8 = np.clip(np.rint(d * 255.0), 0, 255).astype(np.uint8)
+    hist = np.bincount(d_u8.ravel(), minlength=256).astype(np.float64)
+    total = hist.sum()
+    if total <= 0:
+        return float(lo)
+    probs = hist / total
+    bins = np.arange(256, dtype=np.float64)
+    w0 = np.cumsum(probs)
+    w1 = 1.0 - w0
+    mu0 = np.cumsum(probs * bins)
+    mu_tot = mu0[-1]
+    valid = (w0 > 1e-12) & (w1 > 1e-12)
+    if not np.any(valid):
+        return float(np.clip(float(d.mean()), float(lo), float(hi)))
+    sigma_b2 = np.zeros(256, dtype=np.float64)
+    sigma_b2[valid] = ((mu_tot * w0[valid] - mu0[valid]) ** 2) / (w0[valid] * w1[valid])
+    max_v = float(sigma_b2.max())
+    # Take the midpoint of all tied-optimal bins so empty depth gaps center cleanly
+    best_bins = np.flatnonzero(sigma_b2 >= max_v * (1.0 - 1e-9))
+    t_mid = float(0.5 * (best_bins[0] + best_bins[-1]) + 0.5)
+    return float(np.clip(t_mid / 255.0, float(lo), float(hi)))
+
+
+def _patch_vda_sdpa_attention(vda_dir: Path) -> bool:
+    """Patch Video-Depth-Anything DINOv2 Attention.forward to use PyTorch fused SDPA when xFormers is absent.
+
+    Without xFormers, DINOv2 falls back to naive O(N^2) softmax attention across 32 frames at once,
+    allocating ~8.5 GiB and OOMing 15 GB T4 / 24 GB L4 GPUs. Built-in PyTorch SDPA cuts that to ~0.2 GiB.
+    """
+    attn_file = vda_dir / "video_depth_anything" / "dinov2_layers" / "attention.py"
+    if not attn_file.is_file():
+        return False
+    src = attn_file.read_text(encoding="utf-8", errors="replace")
+    if "_cyclops_sdpa_forward" in src:
+        return False
+    patch_lines = [
+        "",
+        "# --- Cyclops SDPA memory-efficient attention patch (avoids ~8.5 GB OOM without xFormers) ---",
+        "import torch.nn.functional as _F_sdpa",
+        "if not XFORMERS_AVAILABLE:",
+        "    def _cyclops_sdpa_forward(self, x):",
+        "        B, N, C = x.shape",
+        "        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)",
+        "        q, k, v = qkv.unbind(0)",
+        "        x = _F_sdpa.scaled_dot_product_attention(q, k, v, dropout_p=self.attn_drop.p if self.training else 0.0)",
+        "        x = x.transpose(1, 2).reshape(B, N, C)",
+        "        x = self.proj(x)",
+        "        x = self.proj_drop(x)",
+        "        return x",
+        "    Attention.forward = _cyclops_sdpa_forward",
+        "",
+    ]
+    attn_file.write_text(src + "\n".join(patch_lines), encoding="utf-8")
+    log("Patched Video-Depth-Anything attention.py -> PyTorch SDPA (memory-efficient fallback)")
+    return True
+
+
 def build_auto_seed_mask(
     frame0_rgb01: np.ndarray,
     depth0: np.ndarray,
     *,
-    ridge_split: float = 0.115,
+    ridge_split: float | str = 0.115,
     optics_repo: Optional[str | Path] = None,
     device: Optional[str] = None,
 ) -> np.ndarray:
@@ -110,6 +170,10 @@ def build_auto_seed_mask(
     if d.shape != (h, w):
         d = cv2.resize(d, (w, h), interpolation=cv2.INTER_CUBIC)
     d = np.clip(d, 0.0, 1.0)
+    if isinstance(ridge_split, str) and ridge_split.strip().lower() == "auto":
+        split_val = estimate_auto_ridge_split(d)
+    else:
+        split_val = float(ridge_split)
 
     _ensure_optics_path(optics_repo)
     try:
@@ -119,7 +183,7 @@ def build_auto_seed_mask(
         from optics.torch_core import luma709
 
         dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        cfg = resolve_rack_focus_config({"preset": "sh058_v003", "ridge_split": float(ridge_split)})
+        cfg = resolve_rack_focus_config({"preset": "sh058_v003", "ridge_split": split_val})
         eng = RackFocusEngine(cfg, device=dev)
         rgb_t = torch.from_numpy(np.clip(rgb, 0.0, 1.0)).permute(2, 0, 1).to(eng.device)
         disp_t = torch.from_numpy(d).to(eng.device)
@@ -129,8 +193,8 @@ def build_auto_seed_mask(
         return np.clip(np.rint(alpha * 255.0), 0.0, 255.0).astype(np.uint8)
     except Exception:
         # Clean dependency-free fallback
-        lo = max(0.0, float(ridge_split) - 0.015)
-        hi = min(1.0, float(ridge_split) + 0.035)
+        lo = max(0.0, split_val - 0.015)
+        hi = min(1.0, split_val + 0.035)
         u = np.clip((d - lo) / max(hi - lo, 1e-4), 0.0, 1.0)
         alpha = u * u * (3.0 - 2.0 * u)
         return np.clip(np.rint(alpha * 255.0), 0.0, 255.0).astype(np.uint8)
@@ -182,6 +246,8 @@ def run_video_depth_anything(
 ) -> Path:
     """Run Video-Depth-Anything on CUDA and write clean-plate + DIS stabilized `depth_vda_f16.npz`."""
     os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    os.environ.setdefault("XFORMERS_DISABLED", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
 
     if not torch.cuda.is_available():
@@ -197,6 +263,7 @@ def run_video_depth_anything(
     log(f"Running Video-Depth-Anything ({enc} @ {max_res}px) on {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB)")
 
     vda_dir = _ensure_git_clone(_VDA_REPO_URL, models_root / "Video-Depth-Anything", auto_install)
+    _patch_vda_sdpa_attention(vda_dir)
     repo_id, ckpt_name = _VDA_HF_REPOS[enc]
     ckpt_dir = vda_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +453,7 @@ def ensure_tier2_caches(
     seed_mask: Optional[Path | str] = None,
     vda_encoder: Optional[str] = None,
     vda_max_res: Optional[int] = None,
-    ridge_split: float = 0.115,
+    ridge_split: float | str = 0.115,
     models_root: Optional[Path | str] = None,
     optics_repo: Optional[Path | str] = None,
     auto_install: bool = True,
@@ -469,6 +536,12 @@ def ensure_tier2_caches(
     }
 
 
+def _parse_ridge_split(val: str) -> float | str:
+    if str(val).strip().lower() == "auto":
+        return "auto"
+    return float(val)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate Tier 2 VDA depth + MatAnyone 2 foreground matte caches")
     ap.add_argument("--input", required=True, type=Path, help="Input video file")
@@ -476,7 +549,7 @@ def main() -> None:
     ap.add_argument("--seed-mask", type=Path, default=None, help="Optional frame-0 foreground seed mask PNG")
     ap.add_argument("--vda-encoder", choices=("vits", "vitb", "vitl"), default=None)
     ap.add_argument("--vda-max-res", type=int, default=None)
-    ap.add_argument("--ridge-split", type=float, default=0.115)
+    ap.add_argument("--ridge-split", type=_parse_ridge_split, default="auto", help="Float depth split or 'auto' (Otsu)")
     ap.add_argument("--models-root", type=Path, default=None)
     ap.add_argument("--optics-repo", type=Path, default=None)
     ap.add_argument("--no-depth", action="store_true", help="Skip Video-Depth-Anything")
