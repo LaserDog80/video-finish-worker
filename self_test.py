@@ -65,6 +65,36 @@ def main() -> None:
         assert j1["ffprobe"]["color_space"] == "bt709", f"Bad colorspace: {j1['ffprobe']}"
         assert j1["media_meta"]["has_audio"], f"Audio dropped: {j1['media_meta']}"
         assert j1["media_meta"]["timecode"] == "01:00:00:00", f"Timecode dropped: {j1['media_meta']}"
+        assert j1["ffprobe"]["color_range"] == "tv"
+        from mov_range import mark_limited
+        from finish_clip import probe_audio_and_timecode, probe_video
+        import hashlib
+        digest = hashlib.sha256(out1.read_bytes()).digest()
+        mark_limited(out1)
+        assert hashlib.sha256(out1.read_bytes()).digest() == digest
+        malformed = td / "malformed.mov"
+        malformed.write_bytes(b"\x00\x00\x00\x20moovtruncated")
+        try:
+            mark_limited(malformed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted invalid movie index")
+
+        # A silent remux must preserve the compressed pictures without inherited audio or timecode.
+        silent = td / "silent.mov"
+        silent_recipe = td / "silent.json"
+        silent_recipe.write_text(json.dumps({"deliver": {"preserve_audio": False, "preserve_timecode": False}}))
+        subprocess.run([sys.executable, str(HERE / "finish_clip.py"), "--input", str(out1),
+                        "--output", str(silent), "--recipe", str(silent_recipe)], check=True)
+        assert probe_video(silent)["color_range"] == "tv"
+        meta = probe_audio_and_timecode(silent)
+        assert not meta["has_audio"] and not meta["timecode"], meta
+
+        def compressed_hash(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
+                                            "-c:v", "copy", "-f", "hash", "-"])
+        assert compressed_hash(out1) == compressed_hash(silent)
 
         # 2. Test cdl_soft_toe + Roughen (B) -> DNxHR HQX + Review MP4
         r2 = td / "recipe_roughen.json"

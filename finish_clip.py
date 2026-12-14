@@ -829,6 +829,15 @@ def main() -> None:
         wd = Path(td)
         cur = args.input
         repaired_audio: Optional[Path] = None
+        from repairs import requires_hdr_workflow
+        source_video = probe_video(cur)
+        if requires_hdr_workflow(source_video):
+            raise ValueError("HDR/BT.2020 input requires a separate workflow before SDR delivery")
+        if source_video.get("color_range") == "pc" and not any(
+            step.get("id") == "repair.colour_tags" and step.get("parameters", {}).get("mode") == "full_to_limited"
+            for step in (recipe.get("repairs") or [])
+        ):
+            raise ValueError("Full-range input requires explicit full_to_limited conversion")
         stage_telemetry["input"] = frame_telemetry(cur)
 
         if recipe.get("repairs"):
@@ -988,7 +997,10 @@ def main() -> None:
                 cmd += ["-timecode", want_tc]
             cmd += ["-movflags", "+write_colr", str(tmp_out)]
             subprocess.run(cmd, check=True)
-        elif want_audio or want_tc:
+        else:
+            # Always stage a video-first MOV with trailing metadata, even for silent inputs.
+            if cur_probe.get("color_range") == "pc":
+                raise ValueError("Full-range ProRes needs explicit range conversion before delivery")
             log(f"Stage 5 [DELIVER]: remuxing ProRes 422 HQ master (audio={want_audio}, tc={want_tc})")
             cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(cur)]
             if want_audio:
@@ -997,10 +1009,20 @@ def main() -> None:
                 cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
             if want_tc:
                 cmd += ["-timecode", want_tc]
+            else:
+                cmd += ["-write_tmcd", "0", "-metadata", "timecode=", "-metadata:s:v:0", "timecode="]
             cmd += ["-movflags", "+write_colr", str(tmp_out)]
             subprocess.run(cmd, check=True)
-        else:
-            shutil.copyfile(cur, tmp_out)
+        if deliver_codec == "prores422hq":
+            from mov_range import mark_limited
+            mark_limited(tmp_out)
+            checked = probe_video(tmp_out)
+            if checked.get("color_range") != "tv" or any(
+                checked.get(k) != "bt709" for k in ("color_space", "color_transfer", "color_primaries")
+            ):
+                raise RuntimeError("Staged ProRes master failed limited-range BT.709 verification")
+        if not decode_check(tmp_out):
+            raise RuntimeError("Master did not decode. Delivery withheld.")
         tmp_out.replace(args.output)
 
         if args.review_mp4:
@@ -1010,14 +1032,13 @@ def main() -> None:
                             audio_src=audio_src if want_audio else None, tune_grain=tune_grain)
             stage_timings["review_mp4_s"] = round(time.time() - ts, 2)
 
-    ok_master = decode_check(args.output)
     ok_review = decode_check(args.review_mp4) if args.review_mp4 else True
     report = {
         "input": str(args.input),
         "output": str(args.output),
         "elapsed_s": round(time.time() - t0, 2),
         "timings": stage_timings,
-        "decode_ok": ok_master and ok_review,
+        "decode_ok": ok_review,
         "ffprobe": probe_video(args.output),
         "media_meta": probe_audio_and_timecode(args.output),
         "sha256": sha256_file(args.output),

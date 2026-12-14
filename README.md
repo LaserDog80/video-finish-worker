@@ -78,3 +78,9 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 - Use a fresh job directory per batch. Cache directories include the input extension. Keep shared seed, depth, matte and model settings consistent across jobs for one input. Split incompatible jobs into separate batches.
 - SDR repairs refuse PQ, HLG and BT.2020 metadata. Keep source, recipe, master, review and report paths distinct. FFV1 in Matroska preserves starting timecode as a tag.
 - For a clean synthetic source, try `"deliver": {"review_tune_grain": false}` to disable x264 grain tuning on the review only. The default remains true. Both settings retain CRF 16 and zero B-frames. Compare adjacent frames and fine detail before choosing.
+
+### ProRes delivery verification
+
+Ship `mov_range.py` together with `finish_clip.py`. The worker stages a non-fragmented ProRes HQ MOV with a trailing movie index. It upgrades a BT.709 QuickTime colour atom to explicit limited-range nclx, checks the output stream tags with FFprobe and decodes the staged file before replacing the master. The check rejects conflicting tags, an unsupported atom layout or an index over 128 MiB. Encoded video samples stay unchanged during the metadata update.
+
+The SDR workflow assumes untagged inputs are limited-range BT.709. Confirm that interpretation before processing. An explicit full-range source requires a `repair.colour_tags` step with `mode` set to `full_to_limited`. HDR and BT.2020 inputs require a separate workflow. Stream tags describe the intended interpretation. Use independent signal and flash checks for delivery review.
