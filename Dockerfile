@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_ROOT_USER_ACTION=ignore
 
 RUN apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils && \
+    apt-get install -y -qq --no-install-recommends curl ca-certificates git xz-utils && \
     rm -rf /var/lib/apt/lists/* && \
     curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" -o /tmp/ffmpeg.tar.xz && \
     tar -xJf /tmp/ffmpeg.tar.xz -C /tmp && \
@@ -26,7 +26,7 @@ RUN pip install --no-cache-dir \
 RUN python3 -c "from torchvision.models.optical_flow import raft_large, Raft_Large_Weights; raft_large(weights=Raft_Large_Weights.DEFAULT, progress=False)"
 
 WORKDIR /opt/video-finish
-COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py batch_repair.py repairs.py pod_worker.py self_test.py /opt/video-finish/
+COPY finish_clip.py filmic_finish.py roughen_py.py grade_py.py batch_repair.py repairs.py tier2_prep.py pod_worker.py self_test.py /opt/video-finish/
 
 RUN python3 /opt/video-finish/self_test.py
 

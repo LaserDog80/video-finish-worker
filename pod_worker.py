@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """
-pod_worker.py — Zero-key RunPod worker for finish_clip.py (supports parallel jobs)
+pod_worker.py — Zero-key RunPod worker for finish_clip.py (supports parallel jobs & Tier 2 caches)
 
 Reads /work/job/jobs.json (presigned R2 GET/PUT URLs only — no keys on the pod).
-Downloads unique inputs once, runs jobs in parallel (up to spec['max_workers']),
-verifies decode + telemetry, and PUTs finished outputs + report.json back to R2.
+Downloads unique inputs (plus optional presigned depth/matte/seed-mask files) once,
+optionally pre-generates shared Tier 2 caches (Video-Depth-Anything + MatAnyone 2) once per
+unique input before parallel workers start, verifies decode + telemetry, and PUTs finished
+outputs + report.json (and optional Tier 2 caches) back to R2.
 """
+
+from __future__ import annotations
 
 import concurrent.futures as cf
 import json
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
 WORK = Path("/work/job")
 T0 = time.time()
+OPTICAL_STAGES = ("haze", "rack_focus", "dust", "anamorphic")
 
 
-def say(*a):
+def say(*a: Any) -> None:
     print(f"[{time.time() - T0:7.1f}s]", *a, flush=True)
 
 
@@ -39,26 +44,93 @@ def curl_put(src: Path, url: str) -> None:
     ], check=True)
 
 
-def run_one_job(job: dict, threads: int) -> dict:
+def _is_optics_firelight(fl_cfg: Dict[str, Any]) -> bool:
+    return bool(
+        fl_cfg.get("engine") == "optics"
+        or (fl_cfg.get("preset") and not fl_cfg.get("settings") and not fl_cfg.get("settings_path"))
+    )
+
+
+def _extract_tier2_request(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return normalized Tier 2 config dict if a job requests Tier 2 depth/matte generation."""
+    raw = job.get("tier2")
+    recipe = job.get("recipe") or {}
+    if not raw:
+        for st in ("rack_focus", "haze", "dust", "firelight"):
+            st_cfg = recipe.get(st)
+            if isinstance(st_cfg, dict) and st_cfg.get("tier2"):
+                raw = st_cfg.get("tier2")
+                break
+    if not raw:
+        return None
+    t2 = dict(raw) if isinstance(raw, dict) else {}
+    rf_cfg = recipe.get("rack_focus") if isinstance(recipe.get("rack_focus"), dict) else {}
+    want_matte_default = bool(rf_cfg)
+    return {
+        "vda": bool(t2.get("vda", True)),
+        "matanyone2": bool(t2.get("matanyone2", want_matte_default)),
+        "vda_encoder": t2.get("vda_encoder") or rf_cfg.get("vda_encoder"),
+        "vda_max_res": t2.get("vda_max_res") or rf_cfg.get("vda_max_res"),
+        "ridge_split": float(t2.get("ridge_split", rf_cfg.get("ridge_split", 0.115))),
+        "models_root": t2.get("models_root"),
+        "auto_install": bool(t2.get("auto_install", True)),
+        "seed_mask": t2.get("seed_mask") or rf_cfg.get("seed_mask"),
+    }
+
+
+def prepare_job_recipe(
+    job: Dict[str, Any],
+    work_dir: Path,
+    shared_clip_cache: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build the runtime recipe dict for `finish_clip.py` with local repo, cache, and asset paths."""
+    recipe = dict(job["recipe"])
+    in_dir = work_dir / "in"
+    optics_dir = work_dir / "cyclops_optics"
+    has_optics = optics_dir.is_dir()
+
+    depth_path = (in_dir / job["depth_name"]) if job.get("depth_name") else None
+    matte_path = (in_dir / job["fg_matte_name"]) if job.get("fg_matte_name") else None
+    seed_path = (in_dir / job["seed_mask_name"]) if job.get("seed_mask_name") else None
+
+    if recipe.get("firelight"):
+        fl_cfg = dict(recipe["firelight"])
+        if _is_optics_firelight(fl_cfg):
+            if has_optics:
+                fl_cfg["repo"] = str(optics_dir)
+            if shared_clip_cache is not None and not fl_cfg.get("clip_cache"):
+                fl_cfg["clip_cache"] = str(shared_clip_cache)
+            if depth_path is not None and not fl_cfg.get("depth_npz"):
+                fl_cfg["depth_npz"] = str(depth_path)
+        else:
+            fl_cfg["repo"] = str(work_dir / "firelight")
+        recipe["firelight"] = fl_cfg
+
+    for opt_stage in OPTICAL_STAGES:
+        if recipe.get(opt_stage):
+            st_cfg = dict(recipe[opt_stage])
+            if has_optics:
+                st_cfg["repo"] = str(optics_dir)
+            if shared_clip_cache is not None and not st_cfg.get("clip_cache"):
+                st_cfg["clip_cache"] = str(shared_clip_cache)
+            if depth_path is not None and not st_cfg.get("depth_npz"):
+                st_cfg["depth_npz"] = str(depth_path)
+            if opt_stage == "rack_focus":
+                if matte_path is not None and not st_cfg.get("fg_matte_npz"):
+                    st_cfg["fg_matte_npz"] = str(matte_path)
+                if seed_path is not None and not st_cfg.get("seed_mask"):
+                    st_cfg["seed_mask"] = str(seed_path)
+            recipe[opt_stage] = st_cfg
+    return recipe
+
+
+def run_one_job(job: Dict[str, Any], threads: int, shared_clip_cache: Optional[Path] = None) -> Dict[str, Any]:
     jid = job["id"]
     t_job = time.time()
     say(f"=== Start {jid} ===")
     src = WORK / "in" / job["input_name"]
 
-    recipe = dict(job["recipe"])
-    if recipe.get("firelight"):
-        fl_cfg = recipe["firelight"]
-        is_optics_fl = (
-            fl_cfg.get("engine") == "optics"
-            or (fl_cfg.get("preset") and not fl_cfg.get("settings") and not fl_cfg.get("settings_path"))
-        )
-        if is_optics_fl and (WORK / "cyclops_optics").is_dir():
-            recipe["firelight"] = dict(fl_cfg, repo=str(WORK / "cyclops_optics"))
-        else:
-            recipe["firelight"] = dict(fl_cfg, repo=str(WORK / "firelight"))
-    for opt_stage in ("haze", "rack_focus", "dust", "anamorphic"):
-        if recipe.get(opt_stage) and (WORK / "cyclops_optics").is_dir():
-            recipe[opt_stage] = dict(recipe[opt_stage], repo=str(WORK / "cyclops_optics"))
+    recipe = prepare_job_recipe(job, WORK, shared_clip_cache=shared_clip_cache)
     recipe_path = WORK / f"{jid}_recipe.json"
     recipe_path.write_text(json.dumps(recipe, indent=2))
 
@@ -100,6 +172,107 @@ def run_one_job(job: dict, threads: int) -> dict:
     return rep
 
 
+def _download_unique_assets(jobs: list[Dict[str, Any]]) -> float:
+    """Download unique input videos plus optional presigned depth, matte, and seed-mask files once."""
+    unique_files: Dict[str, str] = {}
+    for job in jobs:
+        unique_files[job["input_name"]] = job["input_url"]
+        for name_k, url_k in (
+            ("depth_name", "depth_url"),
+            ("fg_matte_name", "fg_matte_url"),
+            ("seed_mask_name", "seed_mask_url"),
+        ):
+            if job.get(name_k) and job.get(url_k):
+                unique_files[job[name_k]] = job[url_k]
+
+    t_dl0 = time.time()
+    for name, url in unique_files.items():
+        dst = WORK / "in" / name
+        if not dst.exists():
+            say(f"Downloading {name}...")
+            curl_get(url, dst)
+            say(f"Downloaded {name} ({dst.stat().st_size / 1e6:.1f} MB)")
+    return round(time.time() - t_dl0, 2)
+
+
+def _prepare_shared_tier2_caches(spec: Dict[str, Any]) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    """Run Tier 2 (Video-Depth-Anything + MatAnyone 2) once per unique input before parallel jobs."""
+    per_input: Dict[str, Dict[str, Any]] = {}
+    for job in spec["jobs"]:
+        req = _extract_tier2_request(job)
+        if not req:
+            continue
+        iname = job["input_name"]
+        slot = per_input.setdefault(
+            iname,
+            {
+                "vda": False,
+                "matanyone2": False,
+                "vda_encoder": req.get("vda_encoder"),
+                "vda_max_res": req.get("vda_max_res"),
+                "ridge_split": req.get("ridge_split", 0.115),
+                "models_root": req.get("models_root"),
+                "auto_install": req.get("auto_install", True),
+                "seed_mask": None,
+                "has_depth": False,
+                "has_matte": False,
+                "depth_put": None,
+                "fg_matte_put": None,
+            },
+        )
+        slot["vda"] = slot["vda"] or req["vda"]
+        slot["matanyone2"] = slot["matanyone2"] or req["matanyone2"]
+        if job.get("depth_name"):
+            slot["has_depth"] = True
+        if job.get("fg_matte_name"):
+            slot["has_matte"] = True
+        if job.get("seed_mask_name") and slot["seed_mask"] is None:
+            slot["seed_mask"] = str(WORK / "in" / job["seed_mask_name"])
+        elif req.get("seed_mask") and slot["seed_mask"] is None:
+            slot["seed_mask"] = req["seed_mask"]
+        if job.get("depth_put") and slot["depth_put"] is None:
+            slot["depth_put"] = job["depth_put"]
+        if job.get("fg_matte_put") and slot["fg_matte_put"] is None:
+            slot["fg_matte_put"] = job["fg_matte_put"]
+
+    if not per_input:
+        return {}, {}
+
+    import tier2_prep
+
+    optics_repo = (WORK / "cyclops_optics") if (WORK / "cyclops_optics").is_dir() else None
+    caches: Dict[str, Path] = {}
+    telemetry: Dict[str, Any] = {}
+    for iname, slot in per_input.items():
+        want_vda = slot["vda"] and not slot["has_depth"]
+        want_ma2 = slot["matanyone2"] and not slot["has_matte"]
+        cache_dir = WORK / "clip_cache" / Path(iname).stem
+        if want_vda or want_ma2:
+            say(f"Preparing Tier 2 cache for {iname} (vda={want_vda}, ma2={want_ma2})...")
+            t2_res = tier2_prep.ensure_tier2_caches(
+                WORK / "in" / iname,
+                cache_dir,
+                want_depth=want_vda,
+                want_fg_matte=want_ma2,
+                seed_mask=slot["seed_mask"],
+                vda_encoder=slot["vda_encoder"],
+                vda_max_res=slot["vda_max_res"],
+                ridge_split=slot["ridge_split"],
+                models_root=slot["models_root"],
+                optics_repo=optics_repo,
+                auto_install=slot["auto_install"],
+            )
+            telemetry[iname] = t2_res
+            if slot["depth_put"] and t2_res.get("depth_npz"):
+                say(f"Uploading Tier 2 depth cache for {iname}...")
+                curl_put(Path(t2_res["depth_npz"]), slot["depth_put"])
+            if slot["fg_matte_put"] and t2_res.get("fg_matte_npz"):
+                say(f"Uploading Tier 2 matte cache for {iname}...")
+                curl_put(Path(t2_res["fg_matte_npz"]), slot["fg_matte_put"])
+        caches[iname] = cache_dir
+    return caches, telemetry
+
+
 def main() -> None:
     spec = json.loads((WORK / "jobs.json").read_text())
     max_workers = int(spec.get("max_workers", 1))
@@ -127,43 +300,44 @@ def main() -> None:
             subprocess.run(["tar", "-xzf", str(op_tgz), "-C", str(op_dir)], check=True)
             say("Unpacked cyclops_optics.")
 
-    # 2. Download unique source inputs once
-    unique_inputs = {}
-    for job in spec["jobs"]:
-        unique_inputs[job["input_name"]] = job["input_url"]
-    t_dl0 = time.time()
-    for name, url in unique_inputs.items():
-        dst = WORK / "in" / name
-        if not dst.exists():
-            say(f"Downloading {name}...")
-            curl_get(url, dst)
-            say(f"Downloaded {name} ({dst.stat().st_size / 1e6:.1f} MB)")
-    t_dl = round(time.time() - t_dl0, 2)
+    # 2. Download unique source inputs and optional presigned depth/matte/seed-mask assets once
+    t_dl = _download_unique_assets(spec["jobs"])
 
-    # 3. Run jobs in parallel
+    # 3. Generate shared Tier 2 caches (Video-Depth-Anything + MatAnyone 2) once per unique input
+    t_t20 = time.time()
+    shared_caches, tier2_telemetry = _prepare_shared_tier2_caches(spec)
+    t_t2 = round(time.time() - t_t20, 2)
+
+    # 4. Run jobs in parallel
     t_run0 = time.time()
     results = []
     with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = [ex.submit(run_one_job, job, threads) for job in spec["jobs"]]
+        futs = [
+            ex.submit(run_one_job, job, threads, shared_caches.get(job["input_name"]))
+            for job in spec["jobs"]
+        ]
         for f in cf.as_completed(futs):
             results.append(f.result())
     t_run = round(time.time() - t_run0, 2)
 
-    summary = {
+    summary: Dict[str, Any] = {
         "round": spec["round"],
         "max_workers": max_workers,
         "threads_per_job": threads,
         "download_s": t_dl,
+        "tier2_prep_s": t_t2,
         "parallel_wall_s": t_run,
         "worker_total_s": round(time.time() - T0, 2),
         "jobs": sorted(results, key=lambda r: r["id"]),
     }
+    if tier2_telemetry:
+        summary["tier2"] = tier2_telemetry
     summary_path = WORK / "out" / "results.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(summary, indent=2))
     if spec.get("results_put"):
         curl_put(summary_path, spec["results_put"])
-    say(f"ALL JOBS COMPLETE in {summary['worker_total_s']}s (parallel wall={t_run}s).")
+    say(f"ALL JOBS COMPLETE in {summary['worker_total_s']}s (tier2={t_t2}s, parallel wall={t_run}s).")
 
 
 if __name__ == "__main__":
