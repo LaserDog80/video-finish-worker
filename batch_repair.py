@@ -141,7 +141,7 @@ def pass1_stream_flows(model, in_path, w, h, max_frames, device):
 
     vf = f"select='lt(n,{max_frames})',format=gray" if max_frames else "format=gray"
     cmd = [
-        "ffmpeg", "-v", "error", "-i", in_path,
+        "ffmpeg", "-v", "error", "-xerror", "-i", in_path,
         "-vf", vf, "-fps_mode", "vfr",
         "-f", "rawvideo", "-pix_fmt", "gray", "-"
     ]
@@ -285,7 +285,6 @@ def pass2_stream_fuse_and_encode(
 
     ring = {}  # frame_idx -> np.uint16 (3, H, W)
     next_read = 0
-
 
     def ensure_loaded(target_max):
         nonlocal next_read

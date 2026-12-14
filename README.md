@@ -100,3 +100,31 @@ Pulse results now report the median signed four-frame harmonic amplitude in
 FFT totals are not comparable. Fewer than nine frames yield zero by convention.
 A zero baseline has no percentage reduction. This is a diagnostic for
 coherent luma modulation only. Keep flash screening and human review separate.
+## Explicit Phase 2 repairs
+
+Add entries to the `repairs` array only after diagnosing the shot. The proposer
+leaves these operations out. Keep an unmodified reference for comparison.
+Frame indices start at zero and include both endpoints. Complete any cadence
+conversion in a separate pass before choosing frame ranges.
+
+| Operation | Parameters and behaviour |
+|---|---|
+| `repair.deflicker` | Supply `start_frame`, `end_frame` and `offsets`. Provide one signed 10-bit luma correction per frame, each in −64…64, up to 65,536 entries. This applies a measured curve. It does not estimate one. |
+| `repair.chroma_balance` | Supply a frame interval plus signed `cb` and `cr` offsets in −64…64. Only the chroma planes change. |
+| `repair.pse_attenuate` | Supply an interval and `amount` in 0…1. The picture moves toward neutral grey (502, 512, 512). Optional `fade_frames` tapers both edges and must leave at least one full-strength frame. |
+| `repair.temporal_pulse` | Use the worker recipe only. Place this step last and omit the legacy `repair` object. The worker runs the existing RAFT fusion and deband. Optional `coherent_pulse` enables an additional global period-four correction. The local Finish planner blocks this route. |
+
+A short measured correction can look like this.
+
+```json
+{"repairs":[{"id":"repair.deflicker","parameters":{"start_frame":8,"end_frame":11,"offsets":[0,-12,0,12]}}]}
+```
+
+Nonzero offsets clamp the adjusted plane to legal 10-bit bounds. Zero corrections
+leave the input samples unchanged. Local Finish verification re-renders a sample
+inside each interval and compares decoded picture hashes. Preview the transitions
+as well. The new interval operations use the same math locally and in the worker.
+
+**Flash mitigation never certifies safety.** Review the original events, both
+edges of the intervention and the complete re-screened derivative. Sudden changes
+in attenuation can create new transitions. Preserve every review flag.

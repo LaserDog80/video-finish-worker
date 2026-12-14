@@ -175,23 +175,45 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
+def route_temporal_pulse(recipe):
+    """Extract an explicit final QC pulse step into the existing RAFT stage."""
+    steps = recipe.get("repairs") or []
+    pulse = [s for s in steps if isinstance(s, dict) and s.get("id") == "repair.temporal_pulse"]
+    if not pulse:
+        return recipe
+    if len(pulse) != 1 or steps[-1] is not pulse[0] or recipe.get("repair") is not None:
+        raise ValueError("Use one repair.temporal_pulse last and omit legacy repair")
+    step = pulse[0]
+    params = step.get("parameters", {})
+    if (set(step) - {"id", "version", "parameters"} or type(step.get("version", 1)) is not int
+            or step.get("version", 1) != 1 or not isinstance(params, dict)
+            or set(params) - {"coherent_pulse"} or type(params.get("coherent_pulse", False)) is not bool):
+        raise ValueError("Invalid repair.temporal_pulse parameters or version")
+    return {**recipe, "repairs": steps[:-1], "repair": {"coherent_pulse": params.get("coherent_pulse", False)}}
+
+
+def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
     import batch_repair
     log("Stage 1 [REPAIR]: running RAFT-Large + 16-bit temporal comb-null + deband")
     device = batch_repair.get_device()
     log(f"  device={device}")
     w, h, fps_str, fps_val, _ = batch_repair.probe_video(str(src))
+    # Container duration may include a longer audio track. Only enforce an exact count.
+    expected = int(probe_video(src).get("nb_frames") or 0)
     model = batch_repair.raft_large(
         weights=batch_repair.Raft_Large_Weights.DEFAULT, progress=False
     ).eval()
     n, fwd, bwd, is_cut, sub_before = batch_repair.pass1_stream_flows(
         model, str(src), w, h, None, device
     )
+    if not n or (expected and n != expected):
+        raise RuntimeError(f"Temporal repair decoded {n} frames, expected {expected}")
     pulse_before = batch_repair.compute_pulse_from_sub(sub_before, fps_val)
+    offsets = batch_repair.coherent_offsets(sub_before, is_cut) if cfg.get("coherent_pulse") is True else None
     sub_after = batch_repair.pass2_stream_fuse_and_encode(
         str(src), str(dst), w, h, fps_str, n, fwd, bwd, is_cut, device,
         max_frames=None,
-        offsets=batch_repair.coherent_offsets(sub_before, is_cut) if cfg.get("coherent_pulse") is True else None,
+        offsets=offsets,
         deband_luma=float(cfg.get("deband_luma", 0.006)),
         deband_chroma=float(cfg.get("deband_chroma", 0.016)),
         deband_range=int(cfg.get("deband_range", 20)),
@@ -199,6 +221,9 @@ def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
     pulse_after = batch_repair.compute_pulse_from_sub(sub_after, fps_val)
     reduction = f"{(1 - pulse_after / pulse_before) * 100:+.1f}%" if pulse_before else "n/a"
     log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({reduction})")
+    return {"id": "repair.temporal_pulse", "frames": n, "coherent_correction": offsets is not None,
+            "input_amplitude": pulse_before, "decoded_stage_amplitude": pulse_after,
+            "units": "full range gray 8-bit codes", "sufficient_samples": n >= 9}
 
 
 def _is_optics_firelight(cfg: Dict[str, Any]) -> bool:
@@ -809,6 +834,7 @@ def main() -> None:
         raise ValueError("Expected a worker recipe object. Check the proposal for blockers.")
     if (recipe.get("deliver") or {}).get("codec", "prores422hq") not in ("prores422hq", "dnxhr_hqx", "ffv1"):
         raise ValueError("Unsupported delivery codec")
+    recipe = route_temporal_pulse(recipe)
     tune_grain = (recipe.get("deliver") or {}).get("review_tune_grain", True)
     if not isinstance(tune_grain, bool):
         raise ValueError("deliver.review_tune_grain must be a boolean")
@@ -860,9 +886,9 @@ def main() -> None:
         if recipe.get("repair"):
             ts = time.time()
             nxt = wd / "01_repaired.mov"
-            run_repair(cur, nxt, recipe["repair"])
+            pulse_metrics = run_repair(cur, nxt, recipe["repair"])
             stage_timings["repair_s"] = round(time.time() - ts, 2)
-            stage_telemetry["repair"] = frame_telemetry(nxt)
+            stage_telemetry["repair"] = {**frame_telemetry(nxt), "pulse": pulse_metrics}
             cur = nxt
 
         firelight_flicker_npz: Optional[Path] = None
