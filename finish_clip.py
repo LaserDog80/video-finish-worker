@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -489,25 +489,47 @@ def _ensure_optics_importable(repo_hint: Optional[str] = None) -> None:
 
 
 def _resolve_clip_cache_paths(cfg: Dict[str, Any]) -> Dict[str, Optional[Path]]:
-    """Resolve optional depth/camera/firelight .npz paths directly or from a clip_cache directory."""
+    """Resolve optional depth/matte/camera/firelight .npz paths directly or from a clip_cache directory.
+
+    When resolving from `clip_cache`, Tier 2 caches (`depth_vda_f16.npz`, `fg_matte_ma2_u8.npz`)
+    are preferred automatically over Tier 1 (`depth_da2_f16.npz`).
+    """
     cache_dir = Path(cfg["clip_cache"]) if cfg.get("clip_cache") else None
-    def _pick(key: str, default_name: str) -> Optional[Path]:
+
+    def _pick(key: str, default_names: Tuple[str, ...]) -> Optional[Path]:
         if cfg.get(key):
             return Path(cfg[key])
         if cache_dir is not None:
-            cand = cache_dir / default_name
-            if cand.is_file():
-                return cand
+            for name in default_names:
+                cand = cache_dir / name
+                if cand.is_file():
+                    return cand
         return None
+
     return {
-        "depth_npz": _pick("depth_npz", "depth_da2_f16.npz"),
-        "camera_npz": _pick("camera_npz", "camera.npz"),
-        "firelight_npz": _pick("firelight_npz", "firelight_field.npz"),
+        "depth_npz": _pick("depth_npz", ("depth_vda_f16.npz", "depth_da2_f16.npz")),
+        "fg_matte_npz": _pick("fg_matte_npz", ("fg_matte_ma2_u8.npz", "fg_matte.npz")),
+        "camera_npz": _pick("camera_npz", ("camera.npz",)),
+        "firelight_npz": _pick("firelight_npz", ("firelight_field.npz",)),
     }
 
 
 def _strip_stage_meta(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    meta_keys = {"repo", "clip_cache", "depth_npz", "camera_npz", "firelight_npz", "device", "max_frames"}
+    meta_keys = {
+        "repo",
+        "clip_cache",
+        "depth_npz",
+        "fg_matte_npz",
+        "camera_npz",
+        "firelight_npz",
+        "device",
+        "max_frames",
+        "tier2",
+        "seed_mask",
+        "vda_encoder",
+        "vda_max_res",
+        "temporal_matte_stabilize",
+    }
     return {k: v for k, v in cfg.items() if k not in meta_keys}
 
 
@@ -532,27 +554,83 @@ def run_haze(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
         raise RuntimeError(f"haze output failed decode check: {dst}")
 
 
-def run_rack_focus(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
+def run_rack_focus(
+    src: Path,
+    dst: Path,
+    cfg: Dict[str, Any],
+    threads: int,
+    workdir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    import inspect
+
     _ensure_optics_importable(cfg.get("repo"))
     from optics.rack_focus import process_video_rack_focus, resolve_rack_focus_config
 
-    paths = _resolve_clip_cache_paths(cfg)
-    if paths["depth_npz"] is None:
-        raise ValueError("rack_focus stage requires 'depth_npz' or a 'clip_cache' containing depth_da2_f16.npz")
     rcfg = resolve_rack_focus_config(_strip_stage_meta(cfg))
-    log(f"Stage 2b [RACK_FOCUS]: preset={cfg.get('preset', 'custom')}, bg_max_radius_px={rcfg.bg_max_radius_px}")
-    rep = process_video_rack_focus(
-        src,
-        dst,
-        rcfg,
-        depth_npz=paths["depth_npz"],
-        codec="prores422hq",
-        max_frames=cfg.get("max_frames"),
-        threads=threads,
-        device=cfg.get("device"),
+    paths = _resolve_clip_cache_paths(cfg)
+
+    tier2_cfg = cfg.get("tier2")
+    if tier2_cfg:
+        t2 = tier2_cfg if isinstance(tier2_cfg, dict) else {}
+        want_depth = bool(t2.get("vda", True)) and paths["depth_npz"] is None
+        want_matte = bool(t2.get("matanyone2", True)) and paths["fg_matte_npz"] is None
+        if want_depth or want_matte:
+            import tier2_prep
+
+            out_cache = Path(cfg["clip_cache"]) if cfg.get("clip_cache") else (
+                (workdir / "tier2_cache") if workdir is not None else dst.parent / "tier2_cache"
+            )
+            log(f"Stage 2b [RACK_FOCUS TIER2]: generating caches in {out_cache} (vda={want_depth}, ma2={want_matte})")
+            t2_res = tier2_prep.ensure_tier2_caches(
+                src,
+                out_cache,
+                want_depth=want_depth,
+                want_fg_matte=want_matte,
+                seed_mask=t2.get("seed_mask") or cfg.get("seed_mask"),
+                vda_encoder=t2.get("vda_encoder") or cfg.get("vda_encoder"),
+                vda_max_res=t2.get("vda_max_res") or cfg.get("vda_max_res"),
+                ridge_split=rcfg.ridge_split,
+                models_root=t2.get("models_root"),
+                optics_repo=cfg.get("repo"),
+                auto_install=bool(t2.get("auto_install", True)),
+            )
+            if paths["depth_npz"] is None and t2_res.get("depth_npz"):
+                paths["depth_npz"] = Path(t2_res["depth_npz"])
+            if paths["fg_matte_npz"] is None and t2_res.get("fg_matte_npz"):
+                paths["fg_matte_npz"] = Path(t2_res["fg_matte_npz"])
+
+    if paths["depth_npz"] is None:
+        raise ValueError(
+            "rack_focus stage requires 'depth_npz', a 'clip_cache' containing depth_vda_f16.npz / "
+            "depth_da2_f16.npz, or 'tier2': true"
+        )
+    log(
+        f"Stage 2b [RACK_FOCUS]: preset={cfg.get('preset', 'custom')}, mode={rcfg.matte_mode}, "
+        f"bg_max_radius_px={rcfg.bg_max_radius_px}, depth={paths['depth_npz'].name}, "
+        f"fg_matte={paths['fg_matte_npz'].name if paths['fg_matte_npz'] else None}"
     )
+    kwargs: Dict[str, Any] = {
+        "depth_npz": paths["depth_npz"],
+        "codec": "prores422hq",
+        "max_frames": cfg.get("max_frames"),
+        "threads": threads,
+        "device": cfg.get("device"),
+    }
+    sig_params = inspect.signature(process_video_rack_focus).parameters
+    if "fg_matte_npz" in sig_params and paths["fg_matte_npz"] is not None:
+        kwargs["fg_matte_npz"] = paths["fg_matte_npz"]
+    if "temporal_matte_stabilize" in sig_params and "temporal_matte_stabilize" in cfg:
+        kwargs["temporal_matte_stabilize"] = bool(cfg["temporal_matte_stabilize"])
+
+    rep = process_video_rack_focus(src, dst, rcfg, **kwargs)
     if not rep.get("decode_ok"):
         raise RuntimeError(f"rack_focus output failed decode check: {dst}")
+    return {
+        "matte_mode": rcfg.matte_mode,
+        "depth_npz": str(paths["depth_npz"]),
+        "fg_matte_npz": str(paths["fg_matte_npz"]) if paths["fg_matte_npz"] is not None else None,
+        "effective_grain_sigma": rep.get("effective_grain_sigma"),
+    }
 
 
 def run_dust(src: Path, dst: Path, cfg: Dict[str, Any], threads: int) -> None:
@@ -696,8 +774,13 @@ def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path
     else:
         cmd += ["-map", "0:v:0", "-an"]
     cmd += [
-        "-vf", "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
-        "-c:v", "libx264", "-crf", "16", "-preset", "fast",
+        "-vf",
+        (
+            "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=tv"
+            ":flags=accurate_rnd+full_chroma_int+full_chroma_inp,"
+            "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+        ),
+        "-c:v", "libx264", "-tune", "grain", "-bf", "0", "-crf", "16", "-preset", "fast",
         *BT709_OUT_TAGS, "-movflags", "+faststart", str(dst),
     ]
     subprocess.run(cmd, check=True)
@@ -770,10 +853,11 @@ def main() -> None:
             stage_telemetry["haze"] = frame_telemetry(nxt)
             cur = nxt
 
+        rack_focus_meta: Optional[Dict[str, Any]] = None
         if recipe.get("rack_focus"):
             ts = time.time()
             nxt = wd / "02b_rack_focus.mov"
-            run_rack_focus(cur, nxt, recipe["rack_focus"], args.threads)
+            rack_focus_meta = run_rack_focus(cur, nxt, recipe["rack_focus"], args.threads, workdir=wd)
             stage_timings["rack_focus_s"] = round(time.time() - ts, 2)
             stage_telemetry["rack_focus"] = frame_telemetry(nxt)
             cur = nxt
@@ -920,6 +1004,8 @@ def main() -> None:
     }
     if repairs_telemetry is not None:
         report["repairs"] = repairs_telemetry
+    if rack_focus_meta is not None:
+        report["rack_focus"] = rack_focus_meta
     if filmic_suppressed:
         report["filmic_suppressed"] = filmic_suppressed
     if args.report:

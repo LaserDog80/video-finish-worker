@@ -204,6 +204,45 @@ def main() -> None:
             assert j5["media_meta"]["has_audio"]
             assert j5["media_meta"]["timecode"] == "01:00:00:00"
 
+            # 5b. Tier 2 Optical Transmittance E2E via clip_cache auto-discovery (depth_vda_f16 + fg_matte_ma2_u8)
+            t2_cache = td / "tier2_clip_cache"
+            t2_cache.mkdir()
+            np.savez(t2_cache / "depth_vda_f16.npz", depth_stab=d_arr)
+            ma_arr = np.zeros((6, 180, 320), dtype=np.uint8)
+            ma_arr[:, 120:, :] = 255
+            np.savez_compressed(t2_cache / "fg_matte_ma2_u8.npz", alphas_u8=ma_arr)
+            r5b = td / "recipe_tier2_transmittance.json"
+            r5b.write_text(json.dumps({
+                "rack_focus": {
+                    "preset": "sh058_transmittance",
+                    "clip_cache": str(t2_cache),
+                    "pull_start_sec": 0.05,
+                    "pull_end_sec": 0.15,
+                    "tier2": True,
+                },
+                "deliver": {"codec": "prores422hq"},
+            }))
+            out5b = td / "out_tier2_rf.mov"
+            mp45b = td / "out_tier2_rf.mp4"
+            rep5b = td / "rep5b.json"
+            subprocess.run([
+                sys.executable, str(HERE / "finish_clip.py"),
+                "--input", str(src), "--output", str(out5b), "--review-mp4", str(mp45b),
+                "--recipe", str(r5b), "--report", str(rep5b), "--threads", "2",
+            ], check=True)
+            j5b = json.loads(rep5b.read_text())
+            assert j5b["decode_ok"], "Tier 2 rack_focus output failed decode_ok"
+            assert j5b["rack_focus"]["matte_mode"] == "optical_transmittance"
+            assert j5b["rack_focus"]["depth_npz"].endswith("depth_vda_f16.npz")
+            assert j5b["rack_focus"]["fg_matte_npz"].endswith("fg_matte_ma2_u8.npz")
+            assert j5b["rack_focus"]["effective_grain_sigma"] > 0.0
+            # Confirm review MP4 has zero B-frames (-bf 0)
+            ptypes = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "frame=pict_type", "-of", "csv=p=0", str(mp45b),
+            ], text=True).strip().splitlines()
+            assert ptypes and "B" not in ptypes, f"Review MP4 should have 0 B-frames, got {ptypes}"
+
         # 6. Test Phase 1 QC-parity repairs (conform + colour_tags + legalize_signal + luma_offset + audio_sync + audio_loudnorm)
         import numpy as np
         import re as _re
@@ -277,7 +316,58 @@ def main() -> None:
         assert -25.0 <= out_i <= -21.0, f"Repaired integrated loudness out of range: {out_i} LUFS"
         assert out_tp <= -0.5, f"Repaired true peak exceeded ceiling: {out_tp} dBTP"
 
-    print("SELF_TEST_OK | ProRes + DNxHR + FFV1 + QC repairs + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
+        # 7. CPU-safe unit checks for Tier 2 cache priority, auto-seed, reuse, and pod_worker recipe injection
+        sys.path.insert(0, str(HERE))
+        import finish_clip
+        import pod_worker
+        import tier2_prep
+
+        cc = td / "cache_prio"
+        cc.mkdir()
+        (cc / "depth_da2_f16.npz").write_bytes(b"da2")
+        p1 = finish_clip._resolve_clip_cache_paths({"clip_cache": str(cc)})
+        assert p1["depth_npz"] == cc / "depth_da2_f16.npz" and p1["fg_matte_npz"] is None
+        (cc / "depth_vda_f16.npz").write_bytes(b"vda")
+        (cc / "fg_matte_ma2_u8.npz").write_bytes(b"ma2")
+        p2 = finish_clip._resolve_clip_cache_paths({"clip_cache": str(cc)})
+        assert p2["depth_npz"] == cc / "depth_vda_f16.npz"
+        assert p2["fg_matte_npz"] == cc / "fg_matte_ma2_u8.npz"
+
+        assert tier2_prep.select_vda_config(48.0) == ("vitl", 1280)
+        assert tier2_prep.select_vda_config(24.0) == ("vitl", 960)
+        assert tier2_prep.select_vda_config(16.0) == ("vitb", 960)
+        syn_rgb = np.full((64, 96, 3), 0.6, dtype=np.float32)
+        syn_rgb[42:, :] = 0.06
+        syn_d = np.full((64, 96), 0.02, dtype=np.float32)
+        syn_d[42:, :] = 0.55
+        seed_u8 = tier2_prep.build_auto_seed_mask(syn_rgb, syn_d, device="cpu")
+        assert seed_u8.shape == (64, 96) and seed_u8.dtype == np.uint8
+        assert seed_u8[50:, :].mean() > 200 and seed_u8[:20, :].mean() < 55
+        # ensure_tier2_caches reuses existing files without CUDA
+        reuse_res = tier2_prep.ensure_tier2_caches(src, cc, want_depth=True, want_fg_matte=True)
+        assert reuse_res["generated"] == []
+        assert reuse_res["depth_npz"].endswith("depth_vda_f16.npz")
+        assert reuse_res["fg_matte_npz"].endswith("fg_matte_ma2_u8.npz")
+
+        wdir = td / "fake_work"
+        (wdir / "cyclops_optics").mkdir(parents=True)
+        prep_r = pod_worker.prepare_job_recipe(
+            {
+                "id": "j1",
+                "input_name": "shot.mp4",
+                "fg_matte_name": "ma2.npz",
+                "seed_mask_name": "f0.png",
+                "recipe": {"rack_focus": {"preset": "sh058_transmittance", "tier2": True}},
+            },
+            wdir,
+            shared_clip_cache=cc,
+        )
+        assert prep_r["rack_focus"]["clip_cache"] == str(cc)
+        assert prep_r["rack_focus"]["fg_matte_npz"] == str(wdir / "in" / "ma2.npz")
+        assert prep_r["rack_focus"]["seed_mask"] == str(wdir / "in" / "f0.png")
+        assert pod_worker._extract_tier2_request({"recipe": {"rack_focus": {"tier2": True}}})["matanyone2"] is True
+
+    print("SELF_TEST_OK | ProRes + DNxHR + FFV1 + QC repairs + Tier2/fg_matte + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
 
 
 if __name__ == "__main__":

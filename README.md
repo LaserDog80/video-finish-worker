@@ -17,7 +17,7 @@ Every stage is independently toggleable (`null` = skipped):
   "repair":     { "deband_luma": 0.006, "deband_chroma": 0.016, "deband_range": 20 },
   "firelight":  { "settings": { "...": "..." } },
   "haze":       { "preset": "arid_dust_haze", "depth_npz": "/path/to/depth_da2_f16.npz" },
-  "rack_focus": { "preset": "sh058_v003", "depth_npz": "/path/to/depth_da2_f16.npz" },
+  "rack_focus": { "preset": "sh058_transmittance", "clip_cache": "/path/to/clip_cache/<hash>", "tier2": true },
   "dust":       { "preset": "candlelit_interior", "clip_cache": "/path/to/clip_cache/<hash>" },
   "anamorphic": { "preset": "panavision-c", "strength": 1.0 },
   "grade":      { "type": "y_curve" | "cdl_soft_toe" | "cube" | "ocio" | "none" },
@@ -39,7 +39,9 @@ Optional float32 linear BT.709 stages powered by `cyclops-optics` (loaded from s
 
 - When `firelight` specifies `"engine": "optics"` (or a `preset` such as `"candle"`, `"hearth"`, `"torch"`, `"ember_glow"` without legacy `settings`/`settings_path`), `finish_clip.py` runs `optics.firelight` and automatically forwards its generated flicker curve to downstream `dust` unless `dust` already provides `firelight_npz`.
 - When `anamorphic` is active (`strength > 0`), `finish_clip.py` automatically suppresses duplicate spherical `ca_strength`, `glare_strength`, and `vignette_strength` in `filmic_finish.py` unless explicitly overridden in `filmic.overrides`, and logs `filmic_suppressed` in the report JSON.
-- `firelight`, `haze`, `rack_focus`, `dust`, and `anamorphic` accept either explicit `.npz` paths (`depth_npz`, `camera_npz`, `firelight_npz`) or a `clip_cache` folder containing `depth_da2_f16.npz`, `camera.npz`, and `firelight_field.npz`.
+- `firelight`, `haze`, `rack_focus`, `dust`, and `anamorphic` accept either explicit `.npz` paths (`depth_npz`, `fg_matte_npz`, `camera_npz`, `firelight_npz`) or a `clip_cache` folder. When resolving from `clip_cache`, Tier 2 caches (`depth_vda_f16.npz`, `fg_matte_ma2_u8.npz`) are preferred automatically over Tier 1 (`depth_da2_f16.npz`).
+- **One-click Tier 2 cloud GPU caches (`tier2_prep.py` + `pod_worker.py`):** setting `"tier2": true` (or `{"vda": true, "matanyone2": true, "seed_mask": "..."}`) on `rack_focus` or on a `pod_worker.py` job automatically generates `depth_vda_f16.npz` (Video-Depth-Anything, clean-plate + DIS stabilized) and `fg_matte_ma2_u8.npz` (MatAnyone 2, using an optional frame-0 `seed_mask` PNG or an auto-derived frame-0 seed mask) once per unique input video before parallel jobs run. `pod_worker.py` also supports presigned `depth_url`/`depth_name`, `fg_matte_url`/`fg_matte_name`, `seed_mask_url`/`seed_mask_name`, and optional `depth_put`/`fg_matte_put` cache uploads.
+- Review MP4s (`--review-mp4`) are encoded with `-tune grain -bf 0` and full-chroma BT.709 scaling to prevent 4-frame B-frame pumping on defocused gradients.
 
 ### OpenColorIO (`grade.type = "ocio"`)
 Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-config-latest` / `cg-config-latest`) or a custom `.ocio` file, preserving 10-bit ProRes 422 HQ, BT.709 tags, audio, and timecode:
