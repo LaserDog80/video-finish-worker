@@ -343,6 +343,21 @@ def main() -> None:
         seed_u8 = tier2_prep.build_auto_seed_mask(syn_rgb, syn_d, device="cpu")
         assert seed_u8.shape == (64, 96) and seed_u8.dtype == np.uint8
         assert seed_u8[50:, :].mean() > 200 and seed_u8[:20, :].mean() < 55
+        # Auto Otsu depth split separates portrait foreground (0.8) from cafe background (0.2)
+        portrait_d = np.full((64, 96), 0.20, dtype=np.float32)
+        portrait_d[:, 28:68] = 0.80
+        auto_sp = tier2_prep.estimate_auto_ridge_split(portrait_d)
+        assert 0.35 <= auto_sp <= 0.65, f"Unexpected auto ridge_split: {auto_sp}"
+        seed_auto = tier2_prep.build_auto_seed_mask(syn_rgb, portrait_d, ridge_split="auto", device="cpu")
+        assert seed_auto[:, 34:62].mean() > 200 and seed_auto[:, :18].mean() < 55
+        # SDPA attention patch is idempotent and cleanly injects memory-efficient attention fallback
+        fake_vda = td / "fake_vda"
+        fake_attn = fake_vda / "video_depth_anything" / "dinov2_layers" / "attention.py"
+        fake_attn.parent.mkdir(parents=True)
+        fake_attn.write_text("XFORMERS_AVAILABLE = False\nclass Attention:\n    pass\n")
+        assert tier2_prep._patch_vda_sdpa_attention(fake_vda) is True
+        assert tier2_prep._patch_vda_sdpa_attention(fake_vda) is False
+        assert "scaled_dot_product_attention" in fake_attn.read_text()
         # ensure_tier2_caches reuses existing files without CUDA
         reuse_res = tier2_prep.ensure_tier2_caches(src, cc, want_depth=True, want_fg_matte=True)
         assert reuse_res["generated"] == []
