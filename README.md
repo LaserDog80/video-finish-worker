@@ -84,3 +84,19 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 Ship `mov_range.py` together with `finish_clip.py`. The worker stages a non-fragmented ProRes HQ MOV with a trailing movie index. It upgrades a BT.709 QuickTime colour atom to explicit limited-range nclx, checks the output stream tags with FFprobe and decodes the staged file before replacing the master. The check rejects conflicting tags, an unsupported atom layout or an index over 128 MiB. Encoded video samples stay unchanged during the metadata update.
 
 The SDR workflow assumes untagged inputs are limited-range BT.709. Confirm that interpretation before processing. An explicit full-range source requires a `repair.colour_tags` step with `mode` set to `full_to_limited`. HDR and BT.2020 inputs require a separate workflow. Stream tags describe the intended interpretation. Use independent signal and flash checks for delivery review.
+
+### Checking a four-frame pulse
+
+The existing RAFT repair stage accepts an optional `"coherent_pulse": true` inside
+its `repair` object. Enable this only after confirming unwanted, stable global
+brightness modulation. The extra correction runs before fusion. It abstains
+for cuts, fewer than 17 frames, amplitudes outside 1.5–6 full-range luma
+codes, inconsistent cycles or spatial disagreement. The usual fusion and
+deband still run. Omit the entire repair stage for an untouched control.
+An intentional periodic light can also pass these tests.
+
+Pulse results now report the median signed four-frame harmonic amplitude in
+8-bit gray levels and remeasure decoded ProRes. Earlier absolute-difference
+FFT totals are not comparable. Fewer than nine frames yield zero by convention.
+A zero baseline has no percentage reduction. This is a diagnostic for
+coherent luma modulation only. Keep flash screening and human review separate.

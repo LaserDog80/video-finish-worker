@@ -14,6 +14,8 @@ designed for 8 GB Apple Silicon Macs + thermal-friendly overnight runs):
   - Atomic writes (.tmp.mov -> verified .mov), resume-safe, per-clip metrics CSV + log
 """
 
+from pathlib import Path
+from mov_range import mark_limited
 import argparse
 import csv
 import gc
@@ -54,15 +56,62 @@ def probe_video(path):
     return w, h, fps_str, fps_val, nb
 
 
+def phase_components(samples):
+    """Fit the coherent four-frame component in 8-bit full-range luma.
+
+    Median signed changes reject local motion. A constant drift cancels
+    over four changes. Absolute differences would erase a sinusoidal pulse.
+    """
+    changes = np.array([np.median(np.subtract(b, a, dtype=np.float32))
+                        for a, b in zip(samples, samples[1:])])
+    cycles = changes[:len(changes) // 4 * 4].reshape(-1, 4)
+    u = (cycles[:, 0] - cycles[:, 2]) / 2
+    v = (cycles[:, 1] - cycles[:, 3]) / 2
+    return np.column_stack((-(u + v) / 2, (u - v) / 2))
+
+
 def compute_pulse_from_sub(sub_list, fps_val):
-    if len(sub_list) < 8:
+    """Amplitude at fps/4, in luma codes. This is not a flash safety test."""
+    if len(sub_list) < 9:
         return 0.0
-    arr = np.stack(sub_list, axis=0)
-    fd = np.abs(arr[1:] - arr[:-1]).mean(axis=(1, 2))
-    fft_mag = np.abs(np.fft.rfft(fd - fd.mean()))
-    freqs = np.fft.rfftfreq(len(fd), d=1.0 / fps_val)
-    idx = np.argmin(np.abs(freqs - fps_val / 4.0))
-    return float(fft_mag[idx])
+    return float(np.linalg.norm(np.median(phase_components(sub_list), axis=0)))
+
+
+def coherent_offsets(samples, cuts):
+    """Opt-in correction of small, persistent whole-shot oscillations only."""
+    if len(samples) < 17 or np.any(cuts):
+        return None
+    cycles = phase_components(samples)
+    phase = np.median(cycles, axis=0)
+    amplitude = np.linalg.norm(phase)
+    if not 1.5 <= amplitude <= 6:
+        return None
+    if np.max(np.linalg.norm(cycles - phase, axis=1)) > 0.3 * amplitude:
+        return None
+    # Check spatial agreement, including corners, to avoid following a face.
+    h, w = samples[0].shape
+    for y in (0, h // 2):
+        for x in (0, w // 2):
+            local = [a[y:y+h//2, x:x+w//2] for a in samples]
+            if np.linalg.norm(np.median(phase_components(local), axis=0) - phase) > 0.35 * amplitude:
+                return None
+    return np.resize(np.r_[phase, -phase], len(samples))
+
+
+def encoded_samples(path, w, h, expected):
+    """Compare the actual encoded picture in the same gray range as pass one."""
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-map", "0:v:0",
+           "-vf", "format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    frames = []
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        while True:
+            buf = proc.stdout.read(w * h)
+            if not buf:
+                break
+            frames.append(np.frombuffer(buf, np.uint8).reshape(h, w)[::8, ::8].copy())
+    if proc.returncode or len(frames) != expected:
+        raise RuntimeError("Incomplete decode of repaired video")
+    return frames
 
 
 def make_raft_input_from_gray(y_u8, raft_w=640, raft_h=360):
@@ -150,7 +199,8 @@ def pass1_stream_flows(model, in_path, w, h, max_frames, device):
         n_read += 1
 
     proc.stdout.close()
-    proc.wait()
+    if proc.wait():
+        raise RuntimeError("Incomplete source decode during flow analysis")
 
     # Move RAFT off MPS to free GPU/unified memory before Pass 2
     model.to("cpu")
@@ -196,7 +246,7 @@ def box_blur(x, radius):
 def pass2_stream_fuse_and_encode(
     in_path, out_mov, w, h, fps_str, N, fwd_flows, bwd_flows, is_cut, device,
     max_frames=None, luma_radius=4, chroma_radius=6,
-    deband_luma=0.006, deband_chroma=0.016, deband_range=20
+    deband_luma=0.006, deband_chroma=0.016, deband_range=20, offsets=None
 ):
     """
     Streaming 13-frame sliding ring buffer:
@@ -209,13 +259,14 @@ def pass2_stream_fuse_and_encode(
 
     vf_in = f"select='lt(n,{max_frames})',format=yuv444p16le" if max_frames else "format=yuv444p16le"
     dec_cmd = [
-        "ffmpeg", "-v", "error", "-i", in_path,
+        "ffmpeg", "-v", "error", "-xerror", "-i", in_path,
         "-vf", vf_in, "-fps_mode", "vfr",
         "-f", "rawvideo", "-pix_fmt", "yuv444p16le", "-"
     ]
     vf_out = (
         f"deband=1thr={deband_luma}:2thr={deband_chroma}:3thr={deband_chroma}:"
-        f"range={deband_range}:direction=6.283185:blur=1:coupling=0"
+        f"range={deband_range}:direction=6.283185:blur=1:coupling=0,"
+        "format=yuv422p10le,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
     )
     enc_cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -225,7 +276,7 @@ def pass2_stream_fuse_and_encode(
         "-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0",
         "-pix_fmt", "yuv422p10le",
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        tmp_mov
+        "-color_range", "tv", "-movflags", "+write_colr", tmp_mov
     ]
 
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE)
@@ -234,7 +285,7 @@ def pass2_stream_fuse_and_encode(
 
     ring = {}  # frame_idx -> np.uint16 (3, H, W)
     next_read = 0
-    sub_after = []
+
 
     def ensure_loaded(target_max):
         nonlocal next_read
@@ -243,6 +294,11 @@ def pass2_stream_fuse_and_encode(
             if len(buf) < frame_bytes:
                 break
             ring[next_read] = np.frombuffer(buf, dtype=np.uint16).reshape(3, h, w).copy()
+            if offsets is not None:
+                # Limited-range Y16 spans 219 * 256 codes. Preserve headroom.
+                shift = round(float(offsets[next_read]) * 219 * 256 / 255)
+                y = ring[next_read][0]
+                y[:] = np.clip(y.astype(np.int32) - shift, 0, 65535)
             next_read += 1
 
     def comb_weight(step, radius):
@@ -333,7 +389,6 @@ def pass2_stream_fuse_and_encode(
 
             res_yuv = torch.cat([res_y, res_uv], dim=1)[0].cpu().numpy()
             out_frame = np.clip(np.round(res_yuv * 65535.0), 0, 65535).astype(np.uint16)
-            sub_after.append(out_frame[0, ::8, ::8].astype(np.float32) / 256.0)
             enc.stdin.write(out_frame.tobytes())
 
             # Evict old frame from ring buffer immediately
@@ -345,21 +400,26 @@ def pass2_stream_fuse_and_encode(
                 print(f"    Fusion+Encode: {t+1}/{N} ({time.time()-t0:.1f}s)", flush=True)
     finally:
         dec.stdout.close()
-        dec.wait()
+        decode_status = dec.wait()
         enc.stdin.close()
         ret = enc.wait()
 
-    if ret != 0:
+    if ret != 0 or decode_status != 0:
         if os.path.exists(tmp_mov):
             os.remove(tmp_mov)
-        raise RuntimeError(f"FFmpeg ProRes encode failed (code {ret})")
+        raise RuntimeError(f"FFmpeg repair failed (decode={decode_status}, encode={ret})")
 
     _, _, _, _, nb_out = probe_video(tmp_mov)
     if nb_out != N:
         os.remove(tmp_mov)
         raise RuntimeError(f"Frame count mismatch: expected {N}, got {nb_out}")
-    os.replace(tmp_mov, out_mov)
-    return sub_after
+    try:
+        mark_limited(Path(tmp_mov))
+        samples = encoded_samples(tmp_mov, w, h, N)
+        os.replace(tmp_mov, out_mov)
+    finally:
+        Path(tmp_mov).unlink(missing_ok=True)
+    return samples
 
 
 def main():
@@ -450,17 +510,18 @@ def main():
                 deband_range=args.deband_range,
             )
             pulse_after = compute_pulse_from_sub(sub_after, fps_val)
-            red_pct = (1.0 - pulse_after / max(pulse_before, 1e-6)) * 100.0
+            red_pct = (1.0 - pulse_after / pulse_before) * 100.0 if pulse_before else None
+            reduction = f"{red_pct:+.1f}%" if red_pct is not None else "n/a"
 
             elapsed = time.time() - t_clip
             out_mb = os.path.getsize(out_path) / (1024 * 1024)
             print(
-                f"    DONE in {elapsed:.1f}s | pulse: {pulse_before:.2f} -> {pulse_after:.2f} ({red_pct:+.1f}%) | {out_mb:.1f} MB -> {out_name}",
+                f"    DONE in {elapsed:.1f}s | pulse: {pulse_before:.2f} -> {pulse_after:.2f} ({reduction}) | {out_mb:.1f} MB -> {out_name}",
                 flush=True,
             )
             writer.writerow([
                 fname, "OK", N, fps_str, n_cuts,
-                round(pulse_before, 3), round(pulse_after, 3), round(red_pct, 1),
+                round(pulse_before, 3), round(pulse_after, 3), round(red_pct, 1) if red_pct is not None else "",
                 round(elapsed, 1), round(out_mb, 1), out_name
             ])
             csv_f.flush()

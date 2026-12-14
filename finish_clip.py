@@ -191,13 +191,14 @@ def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
     sub_after = batch_repair.pass2_stream_fuse_and_encode(
         str(src), str(dst), w, h, fps_str, n, fwd, bwd, is_cut, device,
         max_frames=None,
+        offsets=batch_repair.coherent_offsets(sub_before, is_cut) if cfg.get("coherent_pulse") is True else None,
         deband_luma=float(cfg.get("deband_luma", 0.006)),
         deband_chroma=float(cfg.get("deband_chroma", 0.016)),
         deband_range=int(cfg.get("deband_range", 20)),
     )
     pulse_after = batch_repair.compute_pulse_from_sub(sub_after, fps_val)
-    red_pct = (1.0 - pulse_after / max(pulse_before, 1e-6)) * 100.0
-    log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({red_pct:+.1f}%)")
+    reduction = f"{(1 - pulse_after / pulse_before) * 100:+.1f}%" if pulse_before else "n/a"
+    log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({reduction})")
 
 
 def _is_optics_firelight(cfg: Dict[str, Any]) -> bool:
