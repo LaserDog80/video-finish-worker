@@ -71,3 +71,10 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 ## Public GHCR Images
 - `ghcr.io/laserdog80/video-finish-worker:cpu` — slim Python 3.13 + FFmpeg 7.1 + OpenCV/NumPy/Pillow
 - `ghcr.io/laserdog80/video-finish-worker:gpu` — PyTorch 2.7.1 CUDA 12.8 + FFmpeg 9.1 + pre-cached RAFT-Large weights
+
+### Batch and delivery checks
+
+- Tier 2 seed generation defaults to automatic depth separation. Set `rack_focus.tier2.ridge_split` to `"auto"` or a number to override it independently of the numeric optical split. Supplied depth can seed matting without another VDA run. A requested but missing seed is an error when generating a matte.
+- Use a fresh job directory per batch. Cache directories include the input extension. Keep shared seed, depth, matte and model settings consistent across jobs for one input. Split incompatible jobs into separate batches.
+- SDR repairs refuse PQ, HLG and BT.2020 metadata. Keep source, recipe, master, review and report paths distinct. FFV1 in Matroska preserves starting timecode as a tag.
+- For a clean synthetic source, try `"deliver": {"review_tune_grain": false}` to disable x264 grain tuning on the review only. The default remains true. Both settings retain CRF 16 and zero B-frames. Compare adjacent frames and fine detail before choosing.

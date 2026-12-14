@@ -98,7 +98,12 @@ def probe_audio_and_timecode(path: Path) -> Dict[str, Any]:
     ])
     data = json.loads(out)
     audio_streams = []
-    timecode = (data.get("format", {}).get("tags") or {}).get("timecode")
+    def timecode_tag(stream):
+        # Matroska reports tag names in uppercase.
+        return next((value for key, value in (stream.get("tags") or {}).items()
+                     if key.lower() == "timecode"), None)
+
+    timecode = timecode_tag(data.get("format", {}))
     for s in data.get("streams", []):
         if s.get("codec_type") == "audio":
             audio_streams.append({
@@ -107,7 +112,7 @@ def probe_audio_and_timecode(path: Path) -> Dict[str, Any]:
                 "channels": s.get("channels"),
             })
         if not timecode:
-            tc = (s.get("tags") or {}).get("timecode")
+            tc = timecode_tag(s)
             if tc:
                 timecode = tc
     return {
@@ -589,7 +594,8 @@ def run_rack_focus(
                 seed_mask=t2.get("seed_mask") or cfg.get("seed_mask"),
                 vda_encoder=t2.get("vda_encoder") or cfg.get("vda_encoder"),
                 vda_max_res=t2.get("vda_max_res") or cfg.get("vda_max_res"),
-                ridge_split=rcfg.ridge_split,
+                ridge_split=t2.get("ridge_split", cfg.get("ridge_split", "auto")),
+                seed_depth_npz=paths["depth_npz"],
                 models_root=t2.get("models_root"),
                 optics_repo=cfg.get("repo"),
                 auto_install=bool(t2.get("auto_install", True)),
@@ -763,7 +769,7 @@ def run_filmic(
     return applied_suppression
 
 
-def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None) -> None:
+def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None, *, tune_grain: bool = True) -> None:
     log(f"Stage 5 [REVIEW MP4]: encoding clean H.264 review -> {dst.name}")
     cmd = [
         "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
@@ -780,7 +786,7 @@ def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path
             ":flags=accurate_rnd+full_chroma_int+full_chroma_inp,"
             "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
         ),
-        "-c:v", "libx264", "-tune", "grain", "-bf", "0", "-crf", "16", "-preset", "fast",
+        "-c:v", "libx264", *(["-tune", "grain"] if tune_grain else []), "-bf", "0", "-crf", "16", "-preset", "fast",
         *BT709_OUT_TAGS, "-movflags", "+faststart", str(dst),
     ]
     subprocess.run(cmd, check=True)
@@ -798,6 +804,18 @@ def main() -> None:
 
     t0 = time.time()
     recipe = json.loads(args.recipe.read_text())
+    if not isinstance(recipe, dict):
+        raise ValueError("Expected a worker recipe object. Check the proposal for blockers.")
+    if (recipe.get("deliver") or {}).get("codec", "prores422hq") not in ("prores422hq", "dnxhr_hqx", "ffv1"):
+        raise ValueError("Unsupported delivery codec")
+    tune_grain = (recipe.get("deliver") or {}).get("review_tune_grain", True)
+    if not isinstance(tune_grain, bool):
+        raise ValueError("deliver.review_tune_grain must be a boolean")
+    paths = [args.input, args.recipe, args.output, args.review_mp4, args.report]
+    paths = [p.resolve() for p in paths if p is not None]
+    if any(p == other or (p.exists() and other.exists() and p.samefile(other))
+           for i, p in enumerate(paths) for other in paths[:i]):
+        raise ValueError("Source, recipe, master, review and report must have distinct paths")
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     stage_telemetry: Dict[str, Any] = {}
@@ -806,7 +824,8 @@ def main() -> None:
     filmic_suppressed: Dict[str, float] = {}
     repairs_telemetry: Optional[Dict[str, Any]] = None
 
-    with tempfile.TemporaryDirectory(prefix="finish_clip_") as td:
+    with (tempfile.TemporaryDirectory(prefix="finish_clip_") as td,
+          tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".deliver_") as delivery):
         wd = Path(td)
         cur = args.input
         repaired_audio: Optional[Path] = None
@@ -909,10 +928,11 @@ def main() -> None:
         want_tc = src_meta["timecode"] if (preserve_timecode and src_meta["timecode"]) else None
 
         cur_probe = probe_video(cur)
-        cur_is_prores_hq = cur_probe.get("codec_name") == "prores" and cur_probe.get("pix_fmt") == "yuv422p10le"
+        cur_is_prores_hq = (cur_probe.get("codec_name") == "prores" and cur_probe.get("pix_fmt") == "yuv422p10le"
+                            and cur_probe.get("profile") == "HQ")
 
         out_ext = args.output.suffix or (".mkv" if deliver_codec == "ffv1" else ".mov")
-        tmp_out = args.output.with_suffix(".tmp" + out_ext)
+        tmp_out = Path(delivery) / ("master" + out_ext)
         if deliver_codec == "dnxhr_hqx":
             log("Stage 5 [DELIVER]: encoding DNxHR HQX 10-bit 4:2:2 BT.709 master")
             cmd = [
@@ -946,7 +966,7 @@ def main() -> None:
                 "-vf", SETPARAMS_10BIT,
                 "-c:v", "ffv1", "-level", "3", "-slicecrc", "1",
                 "-pix_fmt", "yuv422p10le", "-field_order", "progressive", *BT709_OUT_TAGS,
-                str(tmp_out),
+                "-metadata", f"timecode={want_tc or ''}", str(tmp_out),
             ]
             subprocess.run(cmd, check=True)
         elif not cur_is_prores_hq:
@@ -986,7 +1006,8 @@ def main() -> None:
         if args.review_mp4:
             ts = time.time()
             args.review_mp4.parent.mkdir(parents=True, exist_ok=True)
-            make_review_mp4(args.output, args.review_mp4, args.threads, audio_src=audio_src if want_audio else None)
+            make_review_mp4(args.output, args.review_mp4, args.threads,
+                            audio_src=audio_src if want_audio else None, tune_grain=tune_grain)
             stage_timings["review_mp4_s"] = round(time.time() - ts, 2)
 
     ok_master = decode_check(args.output)

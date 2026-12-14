@@ -265,7 +265,7 @@ def main() -> None:
             "-map", "0:v:0", "-map", "1:a:0",
             "-vf", "setpts=PTS+1.0/TB",
             "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv422p10le",
-            "-c:a", "pcm_s16le", str(bad_src),
+            "-c:a", "pcm_s16le", "-metadata", "timecode=01:00:00:00", str(bad_src),
         ], input=b"".join(raw_frames), check=True)
 
         r6 = td / "recipe_qc_repairs.json"
@@ -278,7 +278,7 @@ def main() -> None:
                 {"id": "repair.audio_sync", "parameters": {"offset_seconds": -0.05, "sample_rate": 48000}},
                 {"id": "repair.audio_loudnorm", "parameters": {"target_lufs": -23.0, "true_peak_max_dbtp": -1.0, "sample_rate": 48000}},
             ],
-            "deliver": {"codec": "ffv1"},
+            "deliver": {"codec": "ffv1", "review_tune_grain": False},
         }))
         out6 = td / "out_qc_repaired.mkv"
         mp46 = td / "out_qc_repaired.mp4"
@@ -289,6 +289,7 @@ def main() -> None:
             "--recipe", str(r6), "--report", str(rep6), "--threads", "2",
         ], check=True)
         j6 = json.loads(rep6.read_text())
+        assert j6["media_meta"]["timecode"] == "01:00:00:00", j6["media_meta"]
         assert j6["decode_ok"], "QC repaired output failed decode_ok"
         assert j6["ffprobe"]["width"] == 160 and j6["ffprobe"]["height"] == 90, f"Bad geometry: {j6['ffprobe']}"
         assert j6["ffprobe"]["r_frame_rate"] == "25/1", f"Bad fps: {j6['ffprobe']}"
@@ -381,6 +382,37 @@ def main() -> None:
         assert prep_r["rack_focus"]["fg_matte_npz"] == str(wdir / "in" / "ma2.npz")
         assert prep_r["rack_focus"]["seed_mask"] == str(wdir / "in" / "f0.png")
         assert pod_worker._extract_tier2_request({"recipe": {"rack_focus": {"tier2": True}}})["matanyone2"] is True
+        from unittest.mock import patch
+        import repairs
+        for tags in ({"color_space": "bt2020nc"}, {"color_transfer": "arib-std-b67"},
+                     {"color_transfer": "smpte2084"}, {"color_primaries": "bt2020"}):
+            with patch.object(repairs, "_probe_streams", return_value={"streams": [dict(tags, codec_type="video")]}):
+                try:
+                    repairs.run_repairs(src, td / "v", td / "a", [], td)
+                except ValueError as exc:
+                    assert "HDR" in str(exc)
+                else:
+                    raise AssertionError("Accepted wide-gamut input")
+
+        batch = {"input_name": "a.mov", "recipe": {"rack_focus": {"tier2": {"ridge_split": "auto"}}}}
+        assert pod_worker._extract_tier2_request(batch)["ridge_split"] == "auto"
+        with patch.object(pod_worker, "WORK", td), patch.object(tier2_prep, "ensure_tier2_caches", return_value={}) as prep:
+            caches, _ = pod_worker._prepare_shared_tier2_caches(
+                {"jobs": [batch, batch, dict(batch, input_name="a.mp4")]})
+            assert caches["a.mov"] != caches["a.mp4"] and prep.call_count == 2
+            try:
+                pod_worker._prepare_shared_tier2_caches({"jobs": [batch, dict(batch, seed_mask_name="alt.png")]})
+            except ValueError as exc:
+                assert "seed_mask" in str(exc)
+            else:
+                raise AssertionError("Silently combined incompatible seeds")
+
+        np.savez(td / "provided.npz", depth_stab=syn_d[None])
+        with patch.object(tier2_prep, "run_video_depth_anything", side_effect=AssertionError("unexpected VDA")), \
+             patch.object(tier2_prep, "run_matanyone2") as matting:
+            tier2_prep.ensure_tier2_caches(src, td / "seed-test", want_depth=False,
+                                           seed_depth_npz=td / "provided.npz")
+            matting.assert_called_once()
 
     print("SELF_TEST_OK | ProRes + DNxHR + FFV1 + QC repairs + Tier2/fg_matte + y_curve + cdl_soft_toe + OCIO + ref-match/deband + filmic + roughen B + BT.709 + audio/TC verified.")
 

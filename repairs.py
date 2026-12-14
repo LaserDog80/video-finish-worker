@@ -472,6 +472,15 @@ def _run_audio_repairs(
     }
 
 
+def requires_hdr_workflow(video):
+    """Reject wide-gamut signals even when the primaries or transfer tag is missing."""
+    return any(str(video.get(key, "")).strip().lower() in values for key, values in (
+        ("color_transfer", {"smpte2084", "arib-std-b67", "bt2020-10", "bt2020-12"}),
+        ("color_primaries", {"bt2020"}),
+        ("color_space", {"bt2020nc", "bt2020c"}),
+    ))
+
+
 def run_repairs(
     src: Path,
     dst_video: Path,
@@ -486,6 +495,9 @@ def run_repairs(
     `audio_path` (dst_audio if audio was repaired, else None meaning stream-copy original audio).
     """
     normalized = [normalize_repair_step(s) for s in steps]
+    streams = _probe_streams(src)["streams"]
+    if any(requires_hdr_workflow(v) for v in streams if v.get("codec_type") == "video"):
+        raise ValueError("HDR/BT.2020 input requires a separate workflow before SDR repairs")
     conform_cfg: Optional[Dict[str, Any]] = None
     colour_cfg: Optional[Dict[str, Any]] = None
     pixel_steps: List[Dict[str, Any]] = []
