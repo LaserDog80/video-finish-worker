@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-repairs.py -- Phase 1 QC-parity repair executors for video-finish-worker (cloud + local).
+repairs.py -- QC-parity repair executors for video-finish-worker (cloud + local).
 
 Implements the exact repair catalogue shared with cyclops-QC (`cyclops.finish.operations`):
   - repair.conform          : CFR cadence, zero start PTS, progressive deinterlace, even/target size, clean streams
@@ -56,11 +56,79 @@ def _valid_rational(value: Any) -> bool:
         return False
 
 
+WINDOW_REPAIRS = frozenset({"repair.deflicker", "repair.chroma_balance", "repair.pse_attenuate"})
+
+
+def apply_window(y, uv, operation, index):
+    """Apply a reviewed, inclusive native-frame correction in 10-bit code units."""
+    import numpy as np
+
+    p = operation["parameters"]
+    if not p["start_frame"] <= index <= p["end_frame"]:
+        return y, uv
+
+    def shift(plane, amount, high):
+        if not amount:
+            return plane
+        return np.clip(plane.astype(np.int32) + amount, 64, high).astype(plane.dtype)
+
+    if operation["id"] == "repair.deflicker":
+        delta = p["offsets"][index - p["start_frame"]]
+        return shift(y, delta, 940), uv
+    if operation["id"] == "repair.chroma_balance":
+        return y, np.stack([shift(uv[0], p["cb"], 960), shift(uv[1], p["cr"], 960)])
+    if operation["id"] != "repair.pse_attenuate":
+        raise ValueError("Unknown window repair")
+    # Reduce luma and colour contrast toward mid-grey. This cannot certify safety.
+    amount = p["amount"]
+    if p["fade_frames"]:
+        edge = min(index - p["start_frame"], p["end_frame"] - index)
+        amount *= min(1.0, (edge + 1) / (p["fade_frames"] + 1))
+    if amount == 0:
+        return y, uv
+
+    def attenuate(plane, neutral):
+        return np.rint(plane.astype(np.float64) * (1 - amount) + neutral * amount).astype(plane.dtype)
+
+    return attenuate(y, 502), attenuate(uv, 512)
+
+
 def normalize_repair_step(step: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate and apply defaults for one Phase 1 repair operation dict."""
-    if not isinstance(step, dict) or step.get("id") not in PHASE1_REPAIR_IDS:
+    """Validate and apply defaults for one repair operation dict."""
+    if not isinstance(step, dict) or step.get("id") not in (PHASE1_REPAIR_IDS | WINDOW_REPAIRS):
         raise ValueError(f"Unsupported repair operation: {step!r}")
     ident = step["id"]
+    if ident in WINDOW_REPAIRS:
+        p = step.get("parameters")
+        version = step.get("version", 1)
+        if (type(version) is not int or version != 1 or not isinstance(p, dict)
+                or set(step) - {"id", "version", "parameters"}):
+            raise ValueError(f"Invalid {ident} operation")
+        p = p.copy()
+        keys = {"start_frame", "end_frame"}
+        if any(type(p.get(k)) is not int or not 0 <= p[k] < 2**31 for k in keys):
+            raise ValueError("Expected integer frame indices")
+        count = p["end_frame"] - p["start_frame"] + 1
+        if count <= 0:
+            raise ValueError("Empty repair interval")
+        if ident == "repair.deflicker":
+            keys.add("offsets")
+            values = p.get("offsets")
+            if not isinstance(values, list) or not len(values) == count <= 65536:
+                raise ValueError("Expected one offset per frame")
+        elif ident == "repair.chroma_balance":
+            keys.update(("cb", "cr"))
+            values = [p.get("cb"), p.get("cr")]
+        else:
+            keys.update(("amount", "fade_frames"))
+            fade = p.setdefault("fade_frames", 0)
+            if (not _is_finite_number(p.get("amount")) or not 0 <= p["amount"] <= 1
+                    or type(fade) is not int or not 0 <= 2 * fade < count):
+                raise ValueError("Invalid attenuation or fade length")
+            values = []
+        if set(p) != keys or any(type(v) is not int or abs(v) > 64 for v in values):
+            raise ValueError("Expected signed 10-bit code offsets between -64 and 64")
+        return {"id": ident, "version": 1, "parameters": p}
     params = dict(step.get("parameters") or {})
     if ident == "repair.conform":
         out: Dict[str, Any] = {
@@ -342,7 +410,9 @@ def _run_video_pixel_repairs(
             uv = planes[y_count:].reshape(2, h, w // 2).copy()
             clipped_before += int(np.count_nonzero((y < 64) | (y > 940))) + int(np.count_nonzero((uv < 64) | (uv > 960)))
             for step in pixel_steps:
-                if step["id"] == "repair.luma_offset":
+                if step["id"] in WINDOW_REPAIRS:
+                    y, uv = apply_window(y, uv, step, frames)
+                elif step["id"] == "repair.luma_offset":
                     y = apply_luma_offset_y10(y, step["parameters"], frames)
                 elif step["id"] == "repair.legalize_signal":
                     p = step["parameters"]
@@ -357,6 +427,8 @@ def _run_video_pixel_repairs(
         if rc_d != 0 or rc_e != 0:
             raise RuntimeError(f"10-bit pixel repair pipe failed (dec={rc_d}, enc={rc_e})")
 
+    if any(s["id"] in WINDOW_REPAIRS and s["parameters"]["end_frame"] >= frames for s in pixel_steps):
+        raise ValueError("Window exceeds decoded frame count")
     return {
         "frames": frames,
         "illegal_samples_before": clipped_before,
@@ -472,6 +544,15 @@ def _run_audio_repairs(
     }
 
 
+def requires_hdr_workflow(video):
+    """Reject wide-gamut signals even when the primaries or transfer tag is missing."""
+    return any(str(video.get(key, "")).strip().lower() in values for key, values in (
+        ("color_transfer", {"smpte2084", "arib-std-b67", "bt2020-10", "bt2020-12"}),
+        ("color_primaries", {"bt2020"}),
+        ("color_space", {"bt2020nc", "bt2020c"}),
+    ))
+
+
 def run_repairs(
     src: Path,
     dst_video: Path,
@@ -480,12 +561,15 @@ def run_repairs(
     workdir: Path,
     threads: int = 4,
 ) -> Dict[str, Any]:
-    """Execute an ordered list of Phase 1 QC-parity repairs.
+    """Execute an ordered list of QC-parity repairs.
 
     Returns telemetry dict including `video_path` (src or dst_video) and
     `audio_path` (dst_audio if audio was repaired, else None meaning stream-copy original audio).
     """
     normalized = [normalize_repair_step(s) for s in steps]
+    streams = _probe_streams(src)["streams"]
+    if any(requires_hdr_workflow(v) for v in streams if v.get("codec_type") == "video"):
+        raise ValueError("HDR/BT.2020 input requires a separate workflow before SDR repairs")
     conform_cfg: Optional[Dict[str, Any]] = None
     colour_cfg: Optional[Dict[str, Any]] = None
     pixel_steps: List[Dict[str, Any]] = []
@@ -498,7 +582,7 @@ def run_repairs(
             conform_cfg = step["parameters"]
         elif ident == "repair.colour_tags":
             colour_cfg = step["parameters"]
-        elif ident in ("repair.luma_offset", "repair.legalize_signal"):
+        elif ident in WINDOW_REPAIRS or ident in ("repair.luma_offset", "repair.legalize_signal"):
             pixel_steps.append(step)
         elif ident == "repair.audio_sync":
             sync_cfg = step["parameters"]
@@ -513,6 +597,10 @@ def run_repairs(
         "audio_path": None,
     }
 
+    if any(s["id"] in WINDOW_REPAIRS for s in pixel_steps) and (conform_cfg or {}).get("target_fps"):
+        raise ValueError("Conform frame rate separately before a native-frame window repair")
+    if any(s["id"] == "repair.pse_attenuate" for s in pixel_steps):
+        telemetry["warning"] = "Mitigation only. Re-screen and review the full result. No safety certification."
     cur_video = src
     if conform_cfg is not None or colour_cfg is not None:
         mid_video = (workdir / "repair_01_conform.mkv") if pixel_steps else dst_video

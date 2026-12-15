@@ -66,12 +66,16 @@ def _extract_tier2_request(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     t2 = dict(raw) if isinstance(raw, dict) else {}
     rf_cfg = recipe.get("rack_focus") if isinstance(recipe.get("rack_focus"), dict) else {}
     want_matte_default = bool(rf_cfg)
+    split = t2.get("ridge_split", rf_cfg.get("ridge_split", "auto"))
+    split = "auto" if str(split).strip().lower() == "auto" else float(split)
+    if split != "auto" and not 0 <= split <= 1:
+        raise ValueError("Tier 2 ridge_split must be auto or a number in [0, 1]")
     return {
         "vda": bool(t2.get("vda", True)),
         "matanyone2": bool(t2.get("matanyone2", want_matte_default)),
         "vda_encoder": t2.get("vda_encoder") or rf_cfg.get("vda_encoder"),
         "vda_max_res": t2.get("vda_max_res") or rf_cfg.get("vda_max_res"),
-        "ridge_split": float(t2.get("ridge_split", rf_cfg.get("ridge_split", 0.115))),
+        "ridge_split": split,
         "models_root": t2.get("models_root"),
         "auto_install": bool(t2.get("auto_install", True)),
         "seed_mask": t2.get("seed_mask") or rf_cfg.get("seed_mask"),
@@ -203,33 +207,19 @@ def _prepare_shared_tier2_caches(spec: Dict[str, Any]) -> Tuple[Dict[str, Path],
         if not req:
             continue
         iname = job["input_name"]
-        slot = per_input.setdefault(
-            iname,
-            {
-                "vda": False,
-                "matanyone2": False,
-                "vda_encoder": req.get("vda_encoder"),
-                "vda_max_res": req.get("vda_max_res"),
-                "ridge_split": req.get("ridge_split", 0.115),
-                "models_root": req.get("models_root"),
-                "auto_install": req.get("auto_install", True),
-                "seed_mask": None,
-                "has_depth": False,
-                "has_matte": False,
-                "depth_put": None,
-                "fg_matte_put": None,
-            },
-        )
-        slot["vda"] = slot["vda"] or req["vda"]
-        slot["matanyone2"] = slot["matanyone2"] or req["matanyone2"]
-        if job.get("depth_name"):
-            slot["has_depth"] = True
-        if job.get("fg_matte_name"):
-            slot["has_matte"] = True
-        if job.get("seed_mask_name") and slot["seed_mask"] is None:
-            slot["seed_mask"] = str(WORK / "in" / job["seed_mask_name"])
-        elif req.get("seed_mask") and slot["seed_mask"] is None:
-            slot["seed_mask"] = req["seed_mask"]
+        # One shared matte cannot represent two different seed or depth choices.
+        seed = str(WORK / "in" / job["seed_mask_name"]) if job.get("seed_mask_name") else req["seed_mask"]
+        options = {key: req[key] for key in ("vda_encoder", "vda_max_res", "ridge_split",
+                                             "models_root", "auto_install")}
+        options.update(seed_mask=seed, depth_name=job.get("depth_name"),
+                       fg_matte_name=job.get("fg_matte_name"))
+        slot = per_input.setdefault(iname, dict(options, vda=False, matanyone2=False,
+                                                depth_put=None, fg_matte_put=None))
+        for key, value in options.items():
+            if slot[key] != value:
+                raise ValueError(f"Conflicting Tier 2 {key} for {iname}. Use separate batches.")
+        slot["vda"] |= req["vda"]
+        slot["matanyone2"] |= req["matanyone2"]
         if job.get("depth_put") and slot["depth_put"] is None:
             slot["depth_put"] = job["depth_put"]
         if job.get("fg_matte_put") and slot["fg_matte_put"] is None:
@@ -244,9 +234,9 @@ def _prepare_shared_tier2_caches(spec: Dict[str, Any]) -> Tuple[Dict[str, Path],
     caches: Dict[str, Path] = {}
     telemetry: Dict[str, Any] = {}
     for iname, slot in per_input.items():
-        want_vda = slot["vda"] and not slot["has_depth"]
-        want_ma2 = slot["matanyone2"] and not slot["has_matte"]
-        cache_dir = WORK / "clip_cache" / Path(iname).stem
+        want_vda = slot["vda"] and not slot["depth_name"]
+        want_ma2 = slot["matanyone2"] and not slot["fg_matte_name"]
+        cache_dir = WORK / "clip_cache" / Path(iname).name
         if want_vda or want_ma2:
             say(f"Preparing Tier 2 cache for {iname} (vda={want_vda}, ma2={want_ma2})...")
             t2_res = tier2_prep.ensure_tier2_caches(
@@ -255,6 +245,7 @@ def _prepare_shared_tier2_caches(spec: Dict[str, Any]) -> Tuple[Dict[str, Path],
                 want_depth=want_vda,
                 want_fg_matte=want_ma2,
                 seed_mask=slot["seed_mask"],
+                seed_depth_npz=WORK / "in" / slot["depth_name"] if slot["depth_name"] else None,
                 vda_encoder=slot["vda_encoder"],
                 vda_max_res=slot["vda_max_res"],
                 ridge_split=slot["ridge_split"],

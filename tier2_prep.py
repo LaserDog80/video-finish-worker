@@ -153,7 +153,7 @@ def build_auto_seed_mask(
     frame0_rgb01: np.ndarray,
     depth0: np.ndarray,
     *,
-    ridge_split: float | str = 0.115,
+    ridge_split: float | str = "auto",
     optics_repo: Optional[str | Path] = None,
     device: Optional[str] = None,
 ) -> np.ndarray:
@@ -450,10 +450,11 @@ def ensure_tier2_caches(
     *,
     want_depth: bool = True,
     want_fg_matte: bool = True,
+    seed_depth_npz: Optional[Path | str] = None,
     seed_mask: Optional[Path | str] = None,
     vda_encoder: Optional[str] = None,
     vda_max_res: Optional[int] = None,
-    ridge_split: float | str = 0.115,
+    ridge_split: float | str = "auto",
     models_root: Optional[Path | str] = None,
     optics_repo: Optional[Path | str] = None,
     auto_install: bool = True,
@@ -472,6 +473,8 @@ def ensure_tier2_caches(
     matte_path = cache_dir / FG_MATTE_MA2_FILENAME
     seed_png_used: Optional[Path] = Path(seed_mask).resolve() if seed_mask else None
 
+    if seed_png_used is not None and not seed_png_used.is_file() and want_fg_matte and (force or not matte_path.is_file()):
+        raise FileNotFoundError(f"Missing requested seed mask: {seed_png_used}")
     generated = []
     timings: Dict[str, float] = {}
 
@@ -497,7 +500,8 @@ def ensure_tier2_caches(
                 raise RuntimeError(f"Could not read seed mask image: {seed_png_used}")
         else:
             # Auto-derive a crisp frame-0 seed mask from frame 0 RGB + depth0
-            if not depth_path.is_file():
+            seed_depth = Path(seed_depth_npz).resolve(strict=True) if seed_depth_npz else depth_path
+            if not seed_depth.is_file():
                 # Need depth0 to auto-seed MatAnyone 2
                 run_video_depth_anything(
                     src,
@@ -515,7 +519,7 @@ def ensure_tier2_caches(
             if not ok0:
                 raise RuntimeError(f"Could not decode frame 0 from {src}")
             rgb0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            with np.load(depth_path) as z:
+            with np.load(seed_depth) as z:
                 d0 = z["depth_stab"][0].astype(np.float32)
             seed_u8 = build_auto_seed_mask(rgb0, d0, ridge_split=ridge_split, optics_repo=optics_repo)
             seed_png_used = cache_dir / AUTO_SEED_FILENAME

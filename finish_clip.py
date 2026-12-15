@@ -98,7 +98,12 @@ def probe_audio_and_timecode(path: Path) -> Dict[str, Any]:
     ])
     data = json.loads(out)
     audio_streams = []
-    timecode = (data.get("format", {}).get("tags") or {}).get("timecode")
+    def timecode_tag(stream):
+        # Matroska reports tag names in uppercase.
+        return next((value for key, value in (stream.get("tags") or {}).items()
+                     if key.lower() == "timecode"), None)
+
+    timecode = timecode_tag(data.get("format", {}))
     for s in data.get("streams", []):
         if s.get("codec_type") == "audio":
             audio_streams.append({
@@ -107,7 +112,7 @@ def probe_audio_and_timecode(path: Path) -> Dict[str, Any]:
                 "channels": s.get("channels"),
             })
         if not timecode:
-            tc = (s.get("tags") or {}).get("timecode")
+            tc = timecode_tag(s)
             if tc:
                 timecode = tc
     return {
@@ -170,29 +175,55 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> None:
+def route_temporal_pulse(recipe):
+    """Extract an explicit final QC pulse step into the existing RAFT stage."""
+    steps = recipe.get("repairs") or []
+    pulse = [s for s in steps if isinstance(s, dict) and s.get("id") == "repair.temporal_pulse"]
+    if not pulse:
+        return recipe
+    if len(pulse) != 1 or steps[-1] is not pulse[0] or recipe.get("repair") is not None:
+        raise ValueError("Use one repair.temporal_pulse last and omit legacy repair")
+    step = pulse[0]
+    params = step.get("parameters", {})
+    if (set(step) - {"id", "version", "parameters"} or type(step.get("version", 1)) is not int
+            or step.get("version", 1) != 1 or not isinstance(params, dict)
+            or set(params) - {"coherent_pulse"} or type(params.get("coherent_pulse", False)) is not bool):
+        raise ValueError("Invalid repair.temporal_pulse parameters or version")
+    return {**recipe, "repairs": steps[:-1], "repair": {"coherent_pulse": params.get("coherent_pulse", False)}}
+
+
+def run_repair(src: Path, dst: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
     import batch_repair
     log("Stage 1 [REPAIR]: running RAFT-Large + 16-bit temporal comb-null + deband")
     device = batch_repair.get_device()
     log(f"  device={device}")
     w, h, fps_str, fps_val, _ = batch_repair.probe_video(str(src))
+    # Container duration may include a longer audio track. Only enforce an exact count.
+    expected = int(probe_video(src).get("nb_frames") or 0)
     model = batch_repair.raft_large(
         weights=batch_repair.Raft_Large_Weights.DEFAULT, progress=False
     ).eval()
     n, fwd, bwd, is_cut, sub_before = batch_repair.pass1_stream_flows(
         model, str(src), w, h, None, device
     )
+    if not n or (expected and n != expected):
+        raise RuntimeError(f"Temporal repair decoded {n} frames, expected {expected}")
     pulse_before = batch_repair.compute_pulse_from_sub(sub_before, fps_val)
+    offsets = batch_repair.coherent_offsets(sub_before, is_cut) if cfg.get("coherent_pulse") is True else None
     sub_after = batch_repair.pass2_stream_fuse_and_encode(
         str(src), str(dst), w, h, fps_str, n, fwd, bwd, is_cut, device,
         max_frames=None,
+        offsets=offsets,
         deband_luma=float(cfg.get("deband_luma", 0.006)),
         deband_chroma=float(cfg.get("deband_chroma", 0.016)),
         deband_range=int(cfg.get("deband_range", 20)),
     )
     pulse_after = batch_repair.compute_pulse_from_sub(sub_after, fps_val)
-    red_pct = (1.0 - pulse_after / max(pulse_before, 1e-6)) * 100.0
-    log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({red_pct:+.1f}%)")
+    reduction = f"{(1 - pulse_after / pulse_before) * 100:+.1f}%" if pulse_before else "n/a"
+    log(f"  REPAIR done: pulse {pulse_before:.2f} -> {pulse_after:.2f} ({reduction})")
+    return {"id": "repair.temporal_pulse", "frames": n, "coherent_correction": offsets is not None,
+            "input_amplitude": pulse_before, "decoded_stage_amplitude": pulse_after,
+            "units": "full range gray 8-bit codes", "sufficient_samples": n >= 9}
 
 
 def _is_optics_firelight(cfg: Dict[str, Any]) -> bool:
@@ -589,7 +620,8 @@ def run_rack_focus(
                 seed_mask=t2.get("seed_mask") or cfg.get("seed_mask"),
                 vda_encoder=t2.get("vda_encoder") or cfg.get("vda_encoder"),
                 vda_max_res=t2.get("vda_max_res") or cfg.get("vda_max_res"),
-                ridge_split=rcfg.ridge_split,
+                ridge_split=t2.get("ridge_split", cfg.get("ridge_split", "auto")),
+                seed_depth_npz=paths["depth_npz"],
                 models_root=t2.get("models_root"),
                 optics_repo=cfg.get("repo"),
                 auto_install=bool(t2.get("auto_install", True)),
@@ -763,7 +795,7 @@ def run_filmic(
     return applied_suppression
 
 
-def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None) -> None:
+def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path] = None, *, tune_grain: bool = True) -> None:
     log(f"Stage 5 [REVIEW MP4]: encoding clean H.264 review -> {dst.name}")
     cmd = [
         "ffmpeg", "-v", "error", "-y", "-threads", str(threads),
@@ -780,7 +812,7 @@ def make_review_mp4(src: Path, dst: Path, threads: int, audio_src: Optional[Path
             ":flags=accurate_rnd+full_chroma_int+full_chroma_inp,"
             "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
         ),
-        "-c:v", "libx264", "-tune", "grain", "-bf", "0", "-crf", "16", "-preset", "fast",
+        "-c:v", "libx264", *(["-tune", "grain"] if tune_grain else []), "-bf", "0", "-crf", "16", "-preset", "fast",
         *BT709_OUT_TAGS, "-movflags", "+faststart", str(dst),
     ]
     subprocess.run(cmd, check=True)
@@ -798,6 +830,19 @@ def main() -> None:
 
     t0 = time.time()
     recipe = json.loads(args.recipe.read_text())
+    if not isinstance(recipe, dict):
+        raise ValueError("Expected a worker recipe object. Check the proposal for blockers.")
+    if (recipe.get("deliver") or {}).get("codec", "prores422hq") not in ("prores422hq", "dnxhr_hqx", "ffv1"):
+        raise ValueError("Unsupported delivery codec")
+    recipe = route_temporal_pulse(recipe)
+    tune_grain = (recipe.get("deliver") or {}).get("review_tune_grain", True)
+    if not isinstance(tune_grain, bool):
+        raise ValueError("deliver.review_tune_grain must be a boolean")
+    paths = [args.input, args.recipe, args.output, args.review_mp4, args.report]
+    paths = [p.resolve() for p in paths if p is not None]
+    if any(p == other or (p.exists() and other.exists() and p.samefile(other))
+           for i, p in enumerate(paths) for other in paths[:i]):
+        raise ValueError("Source, recipe, master, review and report must have distinct paths")
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     stage_telemetry: Dict[str, Any] = {}
@@ -806,10 +851,20 @@ def main() -> None:
     filmic_suppressed: Dict[str, float] = {}
     repairs_telemetry: Optional[Dict[str, Any]] = None
 
-    with tempfile.TemporaryDirectory(prefix="finish_clip_") as td:
+    with (tempfile.TemporaryDirectory(prefix="finish_clip_") as td,
+          tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".deliver_") as delivery):
         wd = Path(td)
         cur = args.input
         repaired_audio: Optional[Path] = None
+        from repairs import requires_hdr_workflow
+        source_video = probe_video(cur)
+        if requires_hdr_workflow(source_video):
+            raise ValueError("HDR/BT.2020 input requires a separate workflow before SDR delivery")
+        if source_video.get("color_range") == "pc" and not any(
+            step.get("id") == "repair.colour_tags" and step.get("parameters", {}).get("mode") == "full_to_limited"
+            for step in (recipe.get("repairs") or [])
+        ):
+            raise ValueError("Full-range input requires explicit full_to_limited conversion")
         stage_telemetry["input"] = frame_telemetry(cur)
 
         if recipe.get("repairs"):
@@ -831,9 +886,9 @@ def main() -> None:
         if recipe.get("repair"):
             ts = time.time()
             nxt = wd / "01_repaired.mov"
-            run_repair(cur, nxt, recipe["repair"])
+            pulse_metrics = run_repair(cur, nxt, recipe["repair"])
             stage_timings["repair_s"] = round(time.time() - ts, 2)
-            stage_telemetry["repair"] = frame_telemetry(nxt)
+            stage_telemetry["repair"] = {**frame_telemetry(nxt), "pulse": pulse_metrics}
             cur = nxt
 
         firelight_flicker_npz: Optional[Path] = None
@@ -909,10 +964,11 @@ def main() -> None:
         want_tc = src_meta["timecode"] if (preserve_timecode and src_meta["timecode"]) else None
 
         cur_probe = probe_video(cur)
-        cur_is_prores_hq = cur_probe.get("codec_name") == "prores" and cur_probe.get("pix_fmt") == "yuv422p10le"
+        cur_is_prores_hq = (cur_probe.get("codec_name") == "prores" and cur_probe.get("pix_fmt") == "yuv422p10le"
+                            and cur_probe.get("profile") == "HQ")
 
         out_ext = args.output.suffix or (".mkv" if deliver_codec == "ffv1" else ".mov")
-        tmp_out = args.output.with_suffix(".tmp" + out_ext)
+        tmp_out = Path(delivery) / ("master" + out_ext)
         if deliver_codec == "dnxhr_hqx":
             log("Stage 5 [DELIVER]: encoding DNxHR HQX 10-bit 4:2:2 BT.709 master")
             cmd = [
@@ -946,7 +1002,7 @@ def main() -> None:
                 "-vf", SETPARAMS_10BIT,
                 "-c:v", "ffv1", "-level", "3", "-slicecrc", "1",
                 "-pix_fmt", "yuv422p10le", "-field_order", "progressive", *BT709_OUT_TAGS,
-                str(tmp_out),
+                "-metadata", f"timecode={want_tc or ''}", str(tmp_out),
             ]
             subprocess.run(cmd, check=True)
         elif not cur_is_prores_hq:
@@ -968,7 +1024,10 @@ def main() -> None:
                 cmd += ["-timecode", want_tc]
             cmd += ["-movflags", "+write_colr", str(tmp_out)]
             subprocess.run(cmd, check=True)
-        elif want_audio or want_tc:
+        else:
+            # Always stage a video-first MOV with trailing metadata, even for silent inputs.
+            if cur_probe.get("color_range") == "pc":
+                raise ValueError("Full-range ProRes needs explicit range conversion before delivery")
             log(f"Stage 5 [DELIVER]: remuxing ProRes 422 HQ master (audio={want_audio}, tc={want_tc})")
             cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(cur)]
             if want_audio:
@@ -977,26 +1036,36 @@ def main() -> None:
                 cmd += ["-map", "0:v:0", "-c:v", "copy", "-an"]
             if want_tc:
                 cmd += ["-timecode", want_tc]
+            else:
+                cmd += ["-write_tmcd", "0", "-metadata", "timecode=", "-metadata:s:v:0", "timecode="]
             cmd += ["-movflags", "+write_colr", str(tmp_out)]
             subprocess.run(cmd, check=True)
-        else:
-            shutil.copyfile(cur, tmp_out)
+        if deliver_codec == "prores422hq":
+            from mov_range import mark_limited
+            mark_limited(tmp_out)
+            checked = probe_video(tmp_out)
+            if checked.get("color_range") != "tv" or any(
+                checked.get(k) != "bt709" for k in ("color_space", "color_transfer", "color_primaries")
+            ):
+                raise RuntimeError("Staged ProRes master failed limited-range BT.709 verification")
+        if not decode_check(tmp_out):
+            raise RuntimeError("Master did not decode. Delivery withheld.")
         tmp_out.replace(args.output)
 
         if args.review_mp4:
             ts = time.time()
             args.review_mp4.parent.mkdir(parents=True, exist_ok=True)
-            make_review_mp4(args.output, args.review_mp4, args.threads, audio_src=audio_src if want_audio else None)
+            make_review_mp4(args.output, args.review_mp4, args.threads,
+                            audio_src=audio_src if want_audio else None, tune_grain=tune_grain)
             stage_timings["review_mp4_s"] = round(time.time() - ts, 2)
 
-    ok_master = decode_check(args.output)
     ok_review = decode_check(args.review_mp4) if args.review_mp4 else True
     report = {
         "input": str(args.input),
         "output": str(args.output),
         "elapsed_s": round(time.time() - t0, 2),
         "timings": stage_timings,
-        "decode_ok": ok_master and ok_review,
+        "decode_ok": ok_review,
         "ffprobe": probe_video(args.output),
         "media_meta": probe_audio_and_timecode(args.output),
         "sha256": sha256_file(args.output),

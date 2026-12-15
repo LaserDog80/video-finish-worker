@@ -71,3 +71,60 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 ## Public GHCR Images
 - `ghcr.io/laserdog80/video-finish-worker:cpu` — slim Python 3.13 + FFmpeg 7.1 + OpenCV/NumPy/Pillow
 - `ghcr.io/laserdog80/video-finish-worker:gpu` — PyTorch 2.7.1 CUDA 12.8 + FFmpeg 9.1 + pre-cached RAFT-Large weights
+
+### Batch and delivery checks
+
+- Tier 2 seed generation defaults to automatic depth separation. Set `rack_focus.tier2.ridge_split` to `"auto"` or a number to override it independently of the numeric optical split. Supplied depth can seed matting without another VDA run. A requested but missing seed is an error when generating a matte.
+- Use a fresh job directory per batch. Cache directories include the input extension. Keep shared seed, depth, matte and model settings consistent across jobs for one input. Split incompatible jobs into separate batches.
+- SDR repairs refuse PQ, HLG and BT.2020 metadata. Keep source, recipe, master, review and report paths distinct. FFV1 in Matroska preserves starting timecode as a tag.
+- For a clean synthetic source, try `"deliver": {"review_tune_grain": false}` to disable x264 grain tuning on the review only. The default remains true. Both settings retain CRF 16 and zero B-frames. Compare adjacent frames and fine detail before choosing.
+
+### ProRes delivery verification
+
+Ship `mov_range.py` together with `finish_clip.py`. The worker stages a non-fragmented ProRes HQ MOV with a trailing movie index. It upgrades a BT.709 QuickTime colour atom to explicit limited-range nclx, checks the output stream tags with FFprobe and decodes the staged file before replacing the master. The check rejects conflicting tags, an unsupported atom layout or an index over 128 MiB. Encoded video samples stay unchanged during the metadata update.
+
+The SDR workflow assumes untagged inputs are limited-range BT.709. Confirm that interpretation before processing. An explicit full-range source requires a `repair.colour_tags` step with `mode` set to `full_to_limited`. HDR and BT.2020 inputs require a separate workflow. Stream tags describe the intended interpretation. Use independent signal and flash checks for delivery review.
+
+### Checking a four-frame pulse
+
+The existing RAFT repair stage accepts an optional `"coherent_pulse": true` inside
+its `repair` object. Enable this only after confirming unwanted, stable global
+brightness modulation. The extra correction runs before fusion. It abstains
+for cuts, fewer than 17 frames, amplitudes outside 1.5–6 full-range luma
+codes, inconsistent cycles or spatial disagreement. The usual fusion and
+deband still run. Omit the entire repair stage for an untouched control.
+An intentional periodic light can also pass these tests.
+
+Pulse results now report the median signed four-frame harmonic amplitude in
+8-bit gray levels and remeasure decoded ProRes. Earlier absolute-difference
+FFT totals are not comparable. Fewer than nine frames yield zero by convention.
+A zero baseline has no percentage reduction. This is a diagnostic for
+coherent luma modulation only. Keep flash screening and human review separate.
+## Explicit Phase 2 repairs
+
+Add entries to the `repairs` array only after diagnosing the shot. The proposer
+leaves these operations out. Keep an unmodified reference for comparison.
+Frame indices start at zero and include both endpoints. Complete any cadence
+conversion in a separate pass before choosing frame ranges.
+
+| Operation | Parameters and behaviour |
+|---|---|
+| `repair.deflicker` | Supply `start_frame`, `end_frame` and `offsets`. Provide one signed 10-bit luma correction per frame, each in −64…64, up to 65,536 entries. This applies a measured curve. It does not estimate one. |
+| `repair.chroma_balance` | Supply a frame interval plus signed `cb` and `cr` offsets in −64…64. Only the chroma planes change. |
+| `repair.pse_attenuate` | Supply an interval and `amount` in 0…1. The picture moves toward neutral grey (502, 512, 512). Optional `fade_frames` tapers both edges and must leave at least one full-strength frame. |
+| `repair.temporal_pulse` | Use the worker recipe only. Place this step last and omit the legacy `repair` object. The worker runs the existing RAFT fusion and deband. Optional `coherent_pulse` enables an additional global period-four correction. The local Finish planner blocks this route. |
+
+A short measured correction can look like this.
+
+```json
+{"repairs":[{"id":"repair.deflicker","parameters":{"start_frame":8,"end_frame":11,"offsets":[0,-12,0,12]}}]}
+```
+
+Nonzero offsets clamp the adjusted plane to legal 10-bit bounds. Zero corrections
+leave the input samples unchanged. Local Finish verification re-renders a sample
+inside each interval and compares decoded picture hashes. Preview the transitions
+as well. The new interval operations use the same math locally and in the worker.
+
+**Flash mitigation never certifies safety.** Review the original events, both
+edges of the intervention and the complete re-screened derivative. Sudden changes
+in attenuation can create new transitions. Preserve every review flag.
