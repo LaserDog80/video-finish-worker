@@ -76,6 +76,7 @@ Runs in 32-bit float via `PyOpenColorIO` with built-in ACES configs (`studio-con
 
 - Tier 2 seed generation defaults to automatic depth separation. Set `rack_focus.tier2.ridge_split` to `"auto"` or a number to override it independently of the numeric optical split. Supplied depth can seed matting without another VDA run. A requested but missing seed is an error when generating a matte.
 - Use a fresh job directory per batch. Cache directories include the input extension. Keep shared seed, depth, matte and model settings consistent across jobs for one input. Split incompatible jobs into separate batches.
+- One failed job does not stop the others. `pod_worker.py` still writes and uploads `results.json`, then exits with code 1. `failed_jobs` lists the failed ids (empty when all succeed), and each failed entry in `jobs` has only `id`, `"status": "failed"` and a short `error` without URLs. The worker log has the full output. A failed shared download or Tier 2 preparation still stops the whole batch before `results.json` is written.
 - SDR repairs refuse PQ, HLG and BT.2020 metadata. Keep source, recipe, master, review and report paths distinct. FFV1 in Matroska preserves starting timecode as a tag.
 - For a clean synthetic source, try `"deliver": {"review_tune_grain": false}` to disable x264 grain tuning on the review only. The default remains true. Both settings retain CRF 16 and zero B-frames. Compare adjacent frames and fine detail before choosing.
 

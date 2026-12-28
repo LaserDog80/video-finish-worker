@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import re
 import subprocess
 import sys
 import time
@@ -42,6 +43,14 @@ def curl_put(src: Path, url: str) -> None:
     subprocess.run([
         "curl", "-fsS", "--retry", "5", "-T", str(src), url,
     ], check=True)
+
+
+def short_error(exc: BaseException) -> str:
+    """Describe a failure for results.json and the log. Commands and URLs are left out: they can be presigned."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        tool = next((Path(str(a)).name for a in exc.cmd if str(a).endswith(".py")), Path(str(exc.cmd[0])).name)
+        return f"{tool} exited with code {exc.returncode}"
+    return f"{type(exc).__name__}: {re.sub(r'https?://[^ ]+', '[url]', str(exc))}"[:300]
 
 
 def _is_optics_firelight(fl_cfg: Dict[str, Any]) -> bool:
@@ -302,13 +311,20 @@ def main() -> None:
     # 4. Run jobs in parallel
     t_run0 = time.time()
     results = []
+    failed = []
     with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = [
-            ex.submit(run_one_job, job, threads, shared_caches.get(job["input_name"]))
+        futs = {
+            ex.submit(run_one_job, job, threads, shared_caches.get(job["input_name"])): job["id"]
             for job in spec["jobs"]
-        ]
+        }
         for f in cf.as_completed(futs):
-            results.append(f.result())
+            try:
+                results.append(f.result())
+            except Exception as exc:
+                jid, error = futs[f], short_error(exc)
+                say(f"=== FAILED {jid} | {error} ===")
+                results.append({"id": jid, "status": "failed", "error": error})
+                failed.append(jid)
     t_run = round(time.time() - t_run0, 2)
 
     summary: Dict[str, Any] = {
@@ -319,6 +335,7 @@ def main() -> None:
         "tier2_prep_s": t_t2,
         "parallel_wall_s": t_run,
         "worker_total_s": round(time.time() - T0, 2),
+        "failed_jobs": sorted(failed),
         "jobs": sorted(results, key=lambda r: r["id"]),
     }
     if tier2_telemetry:
@@ -328,6 +345,9 @@ def main() -> None:
     summary_path.write_text(json.dumps(summary, indent=2))
     if spec.get("results_put"):
         curl_put(summary_path, spec["results_put"])
+    if failed:
+        say(f"{len(failed)} of {len(results)} JOBS FAILED: {', '.join(sorted(failed))}")
+        sys.exit(1)
     say(f"ALL JOBS COMPLETE in {summary['worker_total_s']}s (tier2={t_t2}s, parallel wall={t_run}s).")
 
 
